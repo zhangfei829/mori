@@ -139,5 +139,9 @@ failed is marked, and whoever is handed that row next reads it again.
   is tied to it.
 - Read-ahead publishes slots for table 0 only.
 - A table is immutable; replacing it means writing a new one.
+- A process that is killed cannot remove the shared memory objects
+  (`/dev/shm/umbp_rowtable_<shared_name>_t<table>{m,r,a}`). They stay, with
+  their rows, until a process opens the same table under the same name — which
+  takes the cache over, warm — or until they are deleted by hand.
 - Each store keeps one core busy in its request thread, plus one per directory
   with `busy_poll`.
