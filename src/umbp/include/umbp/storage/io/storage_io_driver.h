@@ -66,7 +66,9 @@ class StorageIoDriver {
   virtual IoStatus SyncMany(const std::vector<int>& fds);
 };
 
-std::unique_ptr<StorageIoDriver> CreateStorageIoDriver(UMBPIoBackend backend, uint32_t queue_depth);
+// poll_completions: see UMBPIoConfig; the POSIX backend ignores it.
+std::unique_ptr<StorageIoDriver> CreateStorageIoDriver(UMBPIoBackend backend, uint32_t queue_depth,
+                                                       bool poll_completions = false);
 
 // For tests: an io_uring driver whose next `eagain_completions` successful
 // completions report -EAGAIN instead, as when the kernel could not issue them.

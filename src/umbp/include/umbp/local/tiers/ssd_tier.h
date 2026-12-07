@@ -53,9 +53,27 @@ namespace mori::umbp {
 //     first (see segment::Index::EvictionOrder);
 //   * a segment is deleted as soon as it is sealed, empty and has no read or
 //     write in flight on its fd.
+//
+// ReadOnly opens a log that is already complete -- a table written once and
+// then served -- and changes nothing in its directory: no directory or segment
+// is created, no tail is truncated, no segment is reclaimed, and the O_DIRECT
+// probe reads an existing segment instead of writing a probe file.  Any number
+// of tiers, in any number of processes, can therefore hold the same directory
+// read-only at once, on a mount they cannot write to.  Every write, evict and
+// clear fails.  The index is built once at open; records another process
+// appends later are not seen.
+enum class SSDAccessMode : int {
+  ReadWrite = 0,
+  ReadOnly = 1,
+};
+
 class SSDTier : public TierBackend {
  public:
-  SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config);
+  // ReadOnly throws std::runtime_error when the directory holds no readable
+  // segment: a read-only tier that can never serve a key is a wrong path, and
+  // reporting it as an empty tier would hide that.
+  SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config,
+          SSDAccessMode access_mode = SSDAccessMode::ReadWrite);
   ~SSDTier() override;
 
   SSDTier(const SSDTier&) = delete;
@@ -112,6 +130,7 @@ class SSDTier : public TierBackend {
   // True when segment I/O is actually bypassing the page cache.  False if
   // direct I/O was never requested, or was requested and the probe failed.
   bool direct_io_active() const { return direct_io_; }
+  bool read_only() const { return access_mode_ == SSDAccessMode::ReadOnly; }
   bool native_async_io() const { return io_driver_->Capabilities().native_async; }
 
   // Calibration only: set before I/O with UMBP_SSD_TIMING=1. Reports batch
@@ -137,6 +156,9 @@ class SSDTier : public TierBackend {
   // Cheaper to trust than a reported capability, and it catches tmpfs/overlayfs
   // (which reject the open) as well as devices needing coarser alignment.
   bool ProbeDirectIo() const;
+  // The same question for a ReadOnly tier, answered without writing: one
+  // aligned block read from the first segment file through an O_DIRECT fd.
+  bool ProbeDirectIoReadOnly() const;
 
   // Makes sure the active segment can take `need_bytes`, rolling to a new one
   // if not.  A segment sealed by the roll that is already empty goes into
@@ -189,6 +211,7 @@ class SSDTier : public TierBackend {
   std::string dir_;
   size_t capacity_;
   UMBPSsdConfig ssd_config_;
+  SSDAccessMode access_mode_ = SSDAccessMode::ReadWrite;
   bool direct_io_ = false;
   uint64_t segment_size_ = 0;
   std::function<void(uint64_t)> payload_timing_observer_;

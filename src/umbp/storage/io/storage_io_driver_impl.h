@@ -29,6 +29,7 @@
 namespace mori::umbp {
 
 std::unique_ptr<StorageIoDriver> CreatePosixStorageIoDriver();
-std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriver(uint32_t queue_depth);
+std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriver(uint32_t queue_depth,
+                                                              bool poll_completions = false);
 
 }  // namespace mori::umbp

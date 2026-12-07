@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -49,8 +50,9 @@ constexpr uint8_t kMaxEagainRetries = 3;
 
 class IoUringStorageIoDriver final : public StorageIoDriver {
  public:
-  explicit IoUringStorageIoDriver(uint32_t queue_depth, uint32_t eagain_completions = 0)
-      : eagain_completions_(eagain_completions) {
+  explicit IoUringStorageIoDriver(uint32_t queue_depth, uint32_t eagain_completions = 0,
+                                  bool poll_completions = false)
+      : eagain_completions_(eagain_completions), poll_completions_(poll_completions) {
     if (queue_depth == 0) queue_depth = 128;
     struct io_uring_params p{};
     ring_fd_ = static_cast<int>(syscall(__NR_io_uring_setup, entriesOrDefault(queue_depth), &p));
@@ -333,7 +335,7 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
       }
 
       if (inflight > 0) {
-        IoStatus status = SubmitAndWait(0, 1);
+        IoStatus status = poll_completions_ ? PollCompletions(inflight) : SubmitAndWait(0, 1);
         if (!status.ok()) return status;
       }
 
@@ -399,6 +401,26 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
 
   static uint32_t entriesOrDefault(uint32_t queue_depth) {
     return queue_depth == 0 ? 128 : queue_depth;
+  }
+
+  // Waits for the `inflight` submitted requests by watching the completion
+  // ring from user space.  A blocking wait puts the thread to sleep once per
+  // batch of completions and it runs again a scheduler wake-up later, which for
+  // a burst of small reads is a large part of the whole read.  Reads slower than
+  // kPollLimit are not that case: the rest of the wait blocks.
+  IoStatus PollCompletions(size_t inflight) {
+    constexpr auto kPollLimit = std::chrono::milliseconds(2);
+    const auto begin = std::chrono::steady_clock::now();
+    const uint32_t want = static_cast<uint32_t>(inflight);
+    for (uint32_t spins = 0; __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE) - *cq_head_ < want;) {
+#if defined(__x86_64__) || defined(__i386__)
+      __builtin_ia32_pause();
+#endif
+      if ((++spins & 1023) == 0 && std::chrono::steady_clock::now() - begin > kPollLimit) {
+        return SubmitAndWait(0, want);
+      }
+    }
+    return IoStatus::Ok();
   }
 
   IoStatus SubmitAndWait(uint32_t to_submit, uint32_t min_complete) {
@@ -559,6 +581,7 @@ class IoUringStorageIoDriver final : public StorageIoDriver {
 
   int ring_fd_ = -1;
   bool ready_ = false;
+  bool poll_completions_ = false;  // ReadBatch only
   uint32_t eagain_completions_;
   bool single_mmap_ = false;
 
@@ -590,8 +613,9 @@ std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriverForTest(uint32_t qu
   return std::make_unique<IoUringStorageIoDriver>(queue_depth, eagain_completions);
 }
 
-std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriver(uint32_t queue_depth) {
-  return std::make_unique<IoUringStorageIoDriver>(queue_depth);
+std::unique_ptr<StorageIoDriver> CreateIoUringStorageIoDriver(uint32_t queue_depth,
+                                                              bool poll_completions) {
+  return std::make_unique<IoUringStorageIoDriver>(queue_depth, 0, poll_completions);
 }
 
 }  // namespace mori::umbp

@@ -34,8 +34,10 @@ class Scanner {
   // O_DIRECT when the tier runs unbuffered, so the fds it installs in the index
   // match the ones SSDTier opens itself.  All of the scanner's own reads are
   // issued in aligned kRecordAlign blocks so they are legal on such an fd.
+  // `read_only` opens the segments O_RDONLY and creates nothing.
   bool ScanDisk(const std::string& dir, StorageIoDriver& io_driver, Index& index,
-                std::string* error_message, int extra_open_flags = 0) const;
+                std::string* error_message, int extra_open_flags = 0,
+                bool read_only = false) const;
 };
 
 }  // namespace mori::umbp::segment

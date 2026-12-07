@@ -72,13 +72,16 @@ class ScopeExit {
 
 }  // namespace
 
-SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config)
+SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& ssd_config,
+                 SSDAccessMode access_mode)
     : TierBackend(StorageTier::LOCAL_SSD),
       dir_(dir),
       capacity_(capacity),
       ssd_config_(ssd_config),
+      access_mode_(access_mode),
       io_driver_(CreateStorageIoDriver(ssd_config.io.backend,
-                                       static_cast<uint32_t>(ssd_config.io.queue_depth))),
+                                       static_cast<uint32_t>(ssd_config.io.queue_depth),
+                                       ssd_config.io.poll_completions)),
       index_(capacity) {
   std::string error_message;
   if (!ssd_config_.Validate(&error_message)) {
@@ -94,12 +97,13 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
     for (size_t i = 0; i < ssd_config_.io.read_rings; ++i) {
       auto ring = std::make_unique<ReadRing>();
       ring->driver = CreateStorageIoDriver(ssd_config_.io.backend,
-                                           static_cast<uint32_t>(ssd_config_.io.queue_depth));
+                                           static_cast<uint32_t>(ssd_config_.io.queue_depth),
+                                           ssd_config_.io.poll_completions);
       read_rings_.push_back(std::move(ring));
     }
   }
   writer_ = std::make_unique<segment::Writer>(*io_driver_, ssd_config_.verify_crc);
-  fs::create_directories(dir_);
+  if (!read_only()) fs::create_directories(dir_);
 
   segment_size_ = ssd_config_.segment_size_bytes;
   const uint64_t slice = (capacity_ / kMinSegmentsPerTier) & ~(segment::kRecordAlign - 1);
@@ -112,7 +116,7 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
   }
 
   if (ssd_config_.direct_io) {
-    direct_io_ = ProbeDirectIo();
+    direct_io_ = read_only() ? ProbeDirectIoReadOnly() : ProbeDirectIo();
     if (!direct_io_) {
       MORI_UMBP_WARN(
           "[SSDTier] {}: direct I/O requested but this filesystem rejects O_DIRECT at {}B "
@@ -130,6 +134,32 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
         "(queue depth 1). Every read is now a synchronous device round trip, which will look "
         "far slower than it needs to — prefer ssd.io.backend=io_uring for direct I/O",
         dir_);
+  }
+
+  if (read_only()) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!ScanDiskLocked() || index_.Segments().empty()) {
+      // The destructor does not run for a constructor that throws.
+      for (auto& kv : index_.MutableSegments()) {
+        if (kv.second.fd >= 0) close(kv.second.fd);
+        kv.second.fd = -1;
+      }
+      throw std::runtime_error("SSDTier: " + dir_ +
+                               " holds no readable segment to open read-only");
+    }
+    for (const auto& kv : index_.Segments()) {
+      const auto& seg = kv.second;
+      struct stat st;
+      if (seg.fd < 0 || fstat(seg.fd, &st) != 0) continue;
+      if (seg.scanned_offset < static_cast<uint64_t>(st.st_size)) {
+        MORI_UMBP_WARN(
+            "[SSDTier] {}: {}B past offset {} are not records this version reads (a torn or "
+            "unfinished write, or an older record format); opened read-only, so they are left "
+            "in place and the keys in them are missing",
+            seg.path, static_cast<uint64_t>(st.st_size) - seg.scanned_offset, seg.scanned_offset);
+      }
+    }
+    return;
   }
 
   std::vector<segment::Meta> doomed;
@@ -180,6 +210,28 @@ bool SSDTier::ProbeDirectIo() const {
   close(fd);
   unlink(path.c_str());
   return ok;
+}
+
+bool SSDTier::ProbeDirectIoReadOnly() const {
+  std::error_code ec;
+  for (const auto& entry : fs::directory_iterator(dir_, ec)) {
+    const std::string name = entry.path().filename().string();
+    if (name.rfind("segment_", 0) != 0) continue;
+    int fd = open(entry.path().c_str(), O_RDONLY | O_DIRECT);
+    if (fd < 0) return false;
+    bool ok = false;
+    try {
+      AlignedBuffer block(static_cast<size_t>(segment::kRecordAlign));
+      // A segment shorter than one block holds no record; a short read is
+      // still an answer from an O_DIRECT fd.
+      ok = pread(fd, block.data(), block.padded_size(), 0) >= 0;
+    } catch (const std::bad_alloc&) {
+      ok = false;
+    }
+    close(fd);
+    return ok;
+  }
+  return false;
 }
 
 void SSDTier::DropUnparsedTailsLocked() {
@@ -321,7 +373,7 @@ bool SSDTier::HasRoomForNewSegment() const {
 }
 
 void SSDTier::CollectReclaimableLocked(uint64_t segment_id, std::vector<segment::Meta>* doomed) {
-  if (doomed == nullptr) return;
+  if (doomed == nullptr || read_only()) return;
   if (segment_id == index_.active_segment_id()) {
     // Still being appended to, so it cannot go -- unless everything written to
     // it is already gone, in which case roll past it and let it go.
@@ -412,12 +464,15 @@ void SSDTier::SetRetiredFileHook(std::function<void(int fd)> on_close,
 
 bool SSDTier::ScanDiskLocked() {
   std::string error_message;
-  bool ok = scanner_.ScanDisk(dir_, *io_driver_, index_, &error_message, SegmentOpenFlags());
+  bool ok = scanner_.ScanDisk(dir_, *io_driver_, index_, &error_message, SegmentOpenFlags(),
+                              read_only());
   index_.RecomputeDiskBytes();  // the scanner sets segment cursors directly
+  if (!ok) MORI_UMBP_ERROR("[SSDTier] {}: scan failed: {}", dir_, error_message);
   return ok;
 }
 
 bool SSDTier::Write(const std::string& key, const void* data, size_t size) {
+  if (read_only()) return false;
   const size_t record_size = static_cast<size_t>(segment::RecordBytes(key.size(), size));
   segment::PreparedRecord pr;
 
@@ -476,7 +531,7 @@ std::vector<bool> SSDTier::BatchWrite(const std::vector<std::string>& keys,
                                       const std::vector<const void*>& data_ptrs,
                                       const std::vector<size_t>& sizes) {
   std::vector<bool> results(keys.size(), false);
-  if (keys.empty()) return results;
+  if (keys.empty() || read_only()) return results;
 
   // Padded size: what the batch will actually occupy on disk, and therefore what
   // the segment-roll check has to be made against.
@@ -1048,9 +1103,15 @@ std::vector<bool> SSDTier::ReadBatchRangesIntoPtr(
 
   // Phase 4 (no lock): lift the bounced runs out to their caller buffers.
   // Disjoint destinations, so this fans out across tier_io_threads.
+  // Only runs that bounced have anything to copy; a batch read straight into
+  // the callers' buffers must not start and join the tier's threads for nothing.
   const auto t_copy = ssdperf::Now();
-  ParallelFor(runs.size(), TierThreads(), [&](size_t j) {
-    if (!run_ok[j]) return;
+  std::vector<size_t> bounced;
+  for (size_t j = 0; j < runs.size(); ++j) {
+    if (run_ok[j] && !runs[j].copies.empty()) bounced.push_back(j);
+  }
+  ParallelFor(bounced.size(), TierThreads(), [&](size_t b) {
+    const size_t j = bounced[b];
     auto& run = runs[j];
     for (const auto& copy : run.copies) {
       const void* src = run.bounce.data() + copy.bounce_offset;
@@ -1104,6 +1165,7 @@ bool SSDTier::Exists(const std::string& key) const {
 }
 
 bool SSDTier::Evict(const std::string& key) {
+  if (read_only()) return false;
   std::vector<segment::Meta> doomed;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1162,6 +1224,7 @@ void SSDTier::Touch(const std::vector<std::string>& keys) {
 }
 
 void SSDTier::Clear() {
+  if (read_only()) return;
   {
     std::lock_guard<std::mutex> lock(mu_);
     for (auto& kv : index_.MutableSegments()) {
@@ -1286,7 +1349,7 @@ IoStatus SSDTier::WritePrepared(int fd, const segment::PreparedRecord& pr, bool 
 }
 
 std::optional<RecordReservation> SSDTier::ReserveRecord(const std::string& key, size_t size) {
-  if (size == 0) return std::nullopt;
+  if (size == 0 || read_only()) return std::nullopt;
   PendingRecord pending;
   writer_->BuildPrefix(key, size, &pending.prefix);
   std::vector<segment::Meta> doomed;

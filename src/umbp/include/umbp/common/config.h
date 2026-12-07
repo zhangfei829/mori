@@ -97,6 +97,12 @@ struct UMBPIoConfig {
   // Rings for batch reads per drive, apart from the write ring, so concurrent
   // batches overlap on the drive.  1 = reads share the write ring and its lock.
   size_t read_rings = 4;
+  // io_uring batch reads watch the completion ring from user space instead of
+  // sleeping in the kernel for each batch of completions.  For bursts of small
+  // reads with a deadline: it removes a scheduler wake-up per wait (tens of
+  // microseconds, a whole quantum on a busy host) and costs a busy core for the
+  // length of the read.  Off by default: large reads gain nothing from it.
+  bool poll_completions = false;
 };
 
 struct UMBPDurabilityConfig {

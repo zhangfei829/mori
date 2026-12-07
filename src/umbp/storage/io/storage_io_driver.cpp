@@ -53,10 +53,10 @@ IoStatus StorageIoDriver::SyncMany(const std::vector<int>& fds) {
   return IoStatus::Ok();
 }
 
-std::unique_ptr<StorageIoDriver> CreateStorageIoDriver(UMBPIoBackend backend,
-                                                       uint32_t queue_depth) {
+std::unique_ptr<StorageIoDriver> CreateStorageIoDriver(UMBPIoBackend backend, uint32_t queue_depth,
+                                                       bool poll_completions) {
   if (backend == UMBPIoBackend::IoUring) {
-    auto driver = CreateIoUringStorageIoDriver(queue_depth);
+    auto driver = CreateIoUringStorageIoDriver(queue_depth, poll_completions);
     if (driver && driver->Capabilities().native_async) return driver;
   }
   return CreatePosixStorageIoDriver();
