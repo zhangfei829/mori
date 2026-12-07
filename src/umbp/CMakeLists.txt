@@ -102,6 +102,8 @@ set(UMBP_CORE_SRCS
     local/tiers/ssd_tier.cpp
     local/tiers/sharded_ssd_tier.cpp
     local/tiers/ssd_backend_factory.cpp
+    local/row_table/row_table_store.cpp
+    local/row_table/row_table_writer.cpp
     storage/spdk/offset_allocator.cpp)
 
 # SPDK Proxy client (shared memory IPC, no SPDK dependency — Linux only)

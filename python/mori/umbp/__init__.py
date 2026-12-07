@@ -84,6 +84,9 @@ from mori.cpp import (  # noqa: E402
     UMBPTierType,
     UMBPExternalKvMatch,
     UMBPExternalKvHitCountEntry,
+    UMBPRowTableConfig,
+    UMBPRowTableStore,
+    UMBPRowTableWriter,
 )
 
 __all__ = [
@@ -115,4 +118,7 @@ __all__ = [
     "UMBPTierType",
     "UMBPExternalKvMatch",
     "UMBPExternalKvHitCountEntry",
+    "UMBPRowTableConfig",
+    "UMBPRowTableStore",
+    "UMBPRowTableWriter",
 ]

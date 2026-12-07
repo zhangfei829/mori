@@ -53,6 +53,8 @@ KeyClasses ClassesOf(const std::string& pool, const std::vector<uint32_t>& tags,
 
 }  // namespace
 
+void RegisterMoriUmbpRowTable(py::module_& m);  // pybind_umbp_row_table.cpp
+
 void RegisterMoriUmbp(py::module_& m) {
   py::register_exception<TransferCompletionUnknown>(m, "TransferCompletionUnknown",
                                                     PyExc_RuntimeError);
@@ -184,7 +186,9 @@ void RegisterMoriUmbp(py::module_& m) {
   py::class_<UMBPIoConfig>(m, "UMBPIoConfig")
       .def(py::init<>())
       .def_readwrite("backend", &UMBPIoConfig::backend)
-      .def_readwrite("queue_depth", &UMBPIoConfig::queue_depth);
+      .def_readwrite("queue_depth", &UMBPIoConfig::queue_depth)
+      .def_readwrite("read_rings", &UMBPIoConfig::read_rings)
+      .def_readwrite("poll_completions", &UMBPIoConfig::poll_completions);
 
   py::class_<UMBPDurabilityConfig>(m, "UMBPDurabilityConfig")
       .def(py::init<>())
@@ -645,6 +649,8 @@ void RegisterMoriUmbp(py::module_& m) {
             return entries;
           },
           py::arg("hashes"), py::call_guard<py::gil_scoped_release>());
+
+  RegisterMoriUmbpRowTable(m);
 }
 
 }  // namespace mori
