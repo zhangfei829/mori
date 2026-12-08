@@ -573,6 +573,33 @@ TEST(SsdTierReadOnly, RefusesADirectoryWithNothingToRead) {
   RemoveDirs(dirs);
 }
 
+// ssd.strict_io turns the two silent fallbacks into a failed open.
+TEST(SsdTierStrictIo, RefusesToDegrade) {
+  const auto dirs = MakeDirs("strict", 1);
+  UMBPSsdConfig cfg = TierConfig();
+  cfg.io.backend = UMBPIoBackend::IoUring;
+  cfg.io.read_rings = 1;
+  bool direct = false, uring = false;
+  {
+    SSDTier probe(dirs[0], cfg.capacity_bytes, cfg);
+    direct = probe.direct_io_active();
+    uring = probe.native_async_io();
+  }
+  cfg.strict_io = true;
+  if (direct && uring) {
+    SSDTier tier(dirs[0], cfg.capacity_bytes, cfg);
+    EXPECT_TRUE(tier.direct_io_active());
+    EXPECT_TRUE(tier.native_async_io());
+  } else {
+    EXPECT_THROW(SSDTier(dirs[0], cfg.capacity_bytes, cfg), std::runtime_error);
+  }
+  // Nothing was asked for that the host could refuse.
+  cfg.direct_io = false;
+  cfg.io.backend = UMBPIoBackend::Posix;
+  EXPECT_NO_THROW(SSDTier(dirs[0], cfg.capacity_bytes, cfg));
+  RemoveDirs(dirs);
+}
+
 // io_uring batch reads that poll for their completions return the same bytes.
 TEST(SsdTierIoUring, PolledBatchReadsAreByteCorrect) {
   const auto dirs = MakeDirs("poll", 1);

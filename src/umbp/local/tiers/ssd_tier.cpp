@@ -89,9 +89,14 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
   }
   if (ssd_config_.io.backend == UMBPIoBackend::IoUring &&
       !io_driver_->Capabilities().native_async) {
+    if (ssd_config_.strict_io) {
+      throw std::runtime_error("SSDTier: " + dir_ +
+                               ": io_uring requested but unavailable (ssd.strict_io)");
+    }
     MORI_UMBP_WARN(
         "SSDTier: io_uring backend requested but unavailable (kernel missing io_uring "
-        "support or restricted by seccomp/capabilities); falling back to POSIX backend");
+        "support, restricted by seccomp/capabilities, or the ring does not fit in "
+        "RLIMIT_MEMLOCK); falling back to POSIX backend");
   }
   if (!io_driver_->Capabilities().thread_safe && ssd_config_.io.read_rings > 1) {
     for (size_t i = 0; i < ssd_config_.io.read_rings; ++i) {
@@ -99,6 +104,20 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
       ring->driver = CreateStorageIoDriver(ssd_config_.io.backend,
                                            static_cast<uint32_t>(ssd_config_.io.queue_depth),
                                            ssd_config_.io.poll_completions);
+      // Every ring is locked memory of its own: the first ones can fit in
+      // RLIMIT_MEMLOCK and a later one not, which then reads one request at a time.
+      if (ssd_config_.io.backend == UMBPIoBackend::IoUring &&
+          !ring->driver->Capabilities().native_async) {
+        if (ssd_config_.strict_io) {
+          throw std::runtime_error("SSDTier: " + dir_ + ": no io_uring for read ring " +
+                                   std::to_string(i) +
+                                   " (RLIMIT_MEMLOCK too small?) (ssd.strict_io)");
+        }
+        MORI_UMBP_WARN(
+            "[SSDTier] {}: read ring {} got no io_uring (RLIMIT_MEMLOCK too small for another "
+            "ring?); batch reads that land on it run one request at a time",
+            dir_, i);
+      }
       read_rings_.push_back(std::move(ring));
     }
   }
@@ -117,6 +136,11 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
 
   if (ssd_config_.direct_io) {
     direct_io_ = read_only() ? ProbeDirectIoReadOnly() : ProbeDirectIo();
+    if (!direct_io_ && ssd_config_.strict_io) {
+      throw std::runtime_error("SSDTier: " + dir_ +
+                               ": direct I/O requested but the filesystem rejects O_DIRECT "
+                               "(ssd.strict_io)");
+    }
     if (!direct_io_) {
       MORI_UMBP_WARN(
           "[SSDTier] {}: direct I/O requested but this filesystem rejects O_DIRECT at {}B "

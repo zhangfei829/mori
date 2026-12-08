@@ -143,6 +143,14 @@ struct UMBPSsdConfig {
   // warning on tmpfs/overlayfs.  Set false to deliberately exploit the page cache.
   bool direct_io = true;
 
+  // Fail instead of degrading: a tier that asked for O_DIRECT or io_uring and
+  // cannot have it (tmpfs/overlayfs, seccomp, a ring that does not fit in
+  // RLIMIT_MEMLOCK) throws at construction.  Without this both fall back with a
+  // warning, to a tier that works but can be 5-30x slower on small reads or
+  // serve from the page cache -- right for a cache that must come up anywhere,
+  // wrong for a deployment or a measurement that assumes the drive.
+  bool strict_io = false;
+
   // Coalesce concurrent reads of the same key: only the first touches the drive,
   // the rest are served by memcpy from its buffer.  For MLA + TP, where every
   // attention-TP rank GETs a byte-identical key; MHA keys carry a per-rank suffix
@@ -824,6 +832,7 @@ struct UMBPConfig {
     cfg.ssd.tier_io_threads = getenv_int("UMBP_SSD_TIER_IO_THREADS", cfg.ssd.tier_io_threads);
     cfg.ssd.io.read_rings = getenv_size("UMBP_SSD_READ_RINGS", cfg.ssd.io.read_rings);
     cfg.ssd.direct_io = getenv_int("UMBP_SSD_DIRECT_IO", cfg.ssd.direct_io ? 1 : 0) != 0;
+    cfg.ssd.strict_io = getenv_int("UMBP_SSD_STRICT_IO", cfg.ssd.strict_io ? 1 : 0) != 0;
     cfg.ssd.single_flight_reads =
         getenv_int("UMBP_SSD_SINGLE_FLIGHT", cfg.ssd.single_flight_reads ? 1 : 0) != 0;
     cfg.ssd.verify_crc = getenv_int("UMBP_SSD_VERIFY_CRC", cfg.ssd.verify_crc ? 1 : 0) != 0;

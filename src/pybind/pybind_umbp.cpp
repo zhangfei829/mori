@@ -206,6 +206,7 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("shard_io_threads", &UMBPSsdConfig::shard_io_threads)
       .def_readwrite("tier_io_threads", &UMBPSsdConfig::tier_io_threads)
       .def_readwrite("direct_io", &UMBPSsdConfig::direct_io)
+      .def_readwrite("strict_io", &UMBPSsdConfig::strict_io)
       .def_readwrite("verify_crc", &UMBPSsdConfig::verify_crc)
       .def_readwrite("single_flight_reads", &UMBPSsdConfig::single_flight_reads)
       .def_readwrite("high_watermark", &UMBPSsdConfig::high_watermark)
