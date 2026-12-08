@@ -87,6 +87,7 @@ from mori.cpp import (  # noqa: E402
     UMBPRowTableConfig,
     UMBPRowTableStore,
     UMBPRowTableWriter,
+    UMBP_ROW_TABLE_MAX_SHARERS,
 )
 
 __all__ = [
@@ -121,4 +122,5 @@ __all__ = [
     "UMBPRowTableConfig",
     "UMBPRowTableStore",
     "UMBPRowTableWriter",
+    "UMBP_ROW_TABLE_MAX_SHARERS",
 ]
