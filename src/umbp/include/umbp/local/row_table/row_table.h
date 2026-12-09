@@ -49,7 +49,9 @@
 // directly (no host call on the request path):
 //   1. the GPU writes ids [positions, k, cols] (int64; -1 in column 0 marks a
 //      padding position) and then meta = {seq, positions, first_table, k,
-//      tables_wanted}, seq increasing by one per request;
+//      tables_wanted, 0, 0, seq}, seq increasing by one per request.  The store
+//      acts once words 0 and 7 both show the new seq, so a requester may write
+//      the eight words in any order or all at once;
 //   2. the store resolves every id of each requested table to a cache slot,
 //      reads the missing rows from SSD into their slots, writes slots
 //      [positions, k, cols] (int32) and then done[table] = seq;
@@ -134,7 +136,8 @@ struct RowTableGeometry {
 struct RowTablePointers {
   uint64_t ids = 0;    // int64 [max_positions, tables, cols], written by the requester
   uint64_t slots = 0;  // int32 [max_positions, tables, cols], written by the store
-  uint64_t meta = 0;   // int64 [8]: seq, positions, first_table, k, tables_wanted (0 = k)
+  uint64_t meta = 0;   // int64 [8]: seq, positions, first_table, k, tables_wanted (0 = k),
+                       // two unused words, seq again
   uint64_t done = 0;   // int64 [tables]: seq of the last request served for the table
   uint64_t polls = 0;  // int64 [tables]: free for the requester (its wait-loop iteration
                        // count is copied into the trace)

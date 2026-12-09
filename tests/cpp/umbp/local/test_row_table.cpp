@@ -140,6 +140,7 @@ class Requester {
     meta[4] = wanted;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     meta[0] = ++seq_;
+    meta[7] = seq_;
     positions_ = positions;
     first_ = first;
     k_ = k;

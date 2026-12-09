@@ -662,7 +662,9 @@ void Store::RequestLoop() {
   int64_t last = 0;
   while (!stop_.load(std::memory_order_relaxed)) {
     const int64_t seq = meta_[0];
-    if (seq == last) {
+    // Word 7 repeats the sequence number: both new means every word in between
+    // was written, whatever order the requester's stores land in.
+    if (seq == last || meta_[7] != seq) {
       CpuRelax();
       continue;
     }
