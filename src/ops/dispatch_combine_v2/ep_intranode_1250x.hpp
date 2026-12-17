@@ -5693,6 +5693,8 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
   const unsigned seq =
       __hip_atomic_load(_lcSeq + blockIdx.x, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) + 1u;
   const unsigned long long flag = seq;
+  constexpr bool kXdb = kCfg.combineExitBarrier && kCfg.worldSize > 8;
+  const unsigned long long phase = kXdb ? args.xdbFlag[blockIdx.x] : 0;
   const int nRecv = min((int)args.totalRecvTokenNum[0], EpMaxRecv(kCfg));
   asm volatile("" ::"s"(nRecv), "v"(seq) : "memory");
   __syncthreads();
@@ -5777,6 +5779,7 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
       }
     }
   }
+  if constexpr (kXdb) EpFp4OvlArrive<kCfg>(args, phase, kCfg.warpPerBlock);
 
   const char* const land = EpLocal<char>(wr, args.offOutTok) + kLandOff;
   unsigned char* const out = reinterpret_cast<unsigned char*>(args.outTokenBuf);
@@ -5881,6 +5884,7 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
   if (tmoT >= 0 && laneId == 0 && atomicAdd(&_lcTmo, 1u) < 8u)
     printf("[LCTMO] rank=%d block=%d wave=%d tok=%d row=%d seq=%u seen=%u\n", myPe, (int)blockIdx.x,
            warpId, tmoT, tmoR, seq, tmoSeen);
+  if constexpr (kXdb) EpFp4OvlWait<kCfg>(args, phase);
   if (thdId == 0)
     __hip_atomic_store(_lcSeq + blockIdx.x, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
