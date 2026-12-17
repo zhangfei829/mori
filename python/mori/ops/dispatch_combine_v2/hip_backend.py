@@ -865,9 +865,12 @@ class EpDispatchCombineOpHip(EpDispatchCombineOp, backend="hip"):
         # never touches it -> left None (binds as 0).
         self.combine_barrier_fan = None
         if self._is1250:
-            max_comb_blocks = max(
+            comb_blocks = [
                 spec.block_num for spec in (*self._combine_specs, *self._push_specs)
-            )
+            ]
+            if self._ll128_split is not None:
+                comb_blocks.append(self._ll128_split["combine"][0])
+            max_comb_blocks = max(comb_blocks)
             if max_comb_blocks > _XDB_FLAG_SLOTS:
                 raise ValueError(
                     f"combine block_num {max_comb_blocks} exceeds the {_XDB_FLAG_SLOTS} "

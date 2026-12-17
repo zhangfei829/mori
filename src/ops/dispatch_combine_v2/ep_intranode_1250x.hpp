@@ -5881,6 +5881,8 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
   if (tmoT >= 0 && laneId == 0 && atomicAdd(&_lcTmo, 1u) < 8u)
     printf("[LCTMO] rank=%d block=%d wave=%d tok=%d row=%d seq=%u seen=%u\n", myPe, (int)blockIdx.x,
            warpId, tmoT, tmoR, seq, tmoSeen);
+  if constexpr (kCfg.combineExitBarrier && kCfg.worldSize > 8)
+    EpCrossDeviceBarrier1250x<kCfg>(args, true);
   if (thdId == 0)
     __hip_atomic_store(_lcSeq + blockIdx.x, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 }
