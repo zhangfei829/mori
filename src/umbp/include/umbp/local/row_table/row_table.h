@@ -49,9 +49,10 @@
 // directly (no host call on the request path):
 //   1. the GPU writes ids [positions, k, cols] (int64; -1 in column 0 marks a
 //      padding position) and then meta = {seq, positions, first_table, k,
-//      tables_wanted, 0, 0, seq}, seq increasing by one per request.  The store
-//      acts once words 0 and 7 both show the new seq, so a requester may write
-//      the eight words in any order or all at once;
+//      tables_wanted, 0, 0, seq}, seq starting at 1 and increasing by one per
+//      request.  The eight words are one cache line, written with one 64-byte
+//      store; the store acts once words 0 and 7 both show the new seq (a header
+//      written word by word must write word 0 and word 7 last);
 //   2. the store resolves every id of each requested table to a cache slot,
 //      reads the missing rows from SSD into their slots, writes slots
 //      [positions, k, cols] (int32) and then done[table] = seq;

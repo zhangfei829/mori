@@ -38,8 +38,10 @@ The table is written once. Stores open it with `SSDAccessMode::ReadOnly`
 ## The store
 
 One `RowTableStore` per process (per GPU). Per table it owns a row cache:
-payload `[slots, row_bytes]` and side data `[slots, aux_bytes]` in host memory
-on 2 MiB pages, registered with the GPU runtime, so the kernel that gathered
+payload `[slots, row_bytes]` and side data `[slots, aux_bytes]` in host memory,
+registered with the GPU runtime (a private cache asks for 2 MiB pages with
+`MADV_HUGEPAGE`; a shared one lives in `/dev/shm` and gets the page size of
+that mount, 4 KiB unless tmpfs huge pages are enabled), so the kernel that gathered
 rows from the whole table by row id gathers them from the cache by slot number
 — same layout, different index.
 
@@ -73,10 +75,12 @@ that opens the same table under that name maps one cache. Rows are the same for
 every process, the processes of a tensor- or expert-parallel model ask for
 overlapping rows, and one shared cache of N× the size misses less than N
 private ones. Stamps and protect marks are per sharer (at most
-`kRowTableMaxSharers`); locks and in-flight marks carry their owner, so a
-process that restarts after dying mid-request releases what its previous life
-held, and a row whose reader died is read by whoever waits for it. The last
-sharer to close removes the shared memory objects.
+`kRowTableMaxSharers`); locks and in-flight marks carry their owner. A set
+lock held by a dead process is taken over by the next one to need it, and a
+row whose reader died is read by whoever waits for it (after `kPendingWait`).
+Stamps and protect marks of a dead process are released only when a process
+opens the same sharer index again; until then the rows it last used stay
+unevictable. The last sharer to close removes the shared memory objects.
 
 ### Reads
 
@@ -133,8 +137,11 @@ checks instead of trusting:
   the page cache.
 
 At run time, ids outside their table, rows the tier could not deliver and
-requests that do not fit are counted in `Stats()` and logged; a slot whose read
-failed is marked, and whoever is handed that row next reads it again.
+requests that do not fit are counted in `Stats()` and logged. An id outside its
+table gets slot 0. A failed read does not hold the request back: it is still
+acknowledged, its slot holds undefined bytes for that request, and the slot is
+marked so that whoever is handed that row next reads it again. A caller that
+cannot accept that checks `failed_reads` (and `invalid_ids`) in `Stats()`.
 
 ## SSD tier changes this needs
 
@@ -156,5 +163,13 @@ failed is marked, and whoever is handed that row next reads it again.
   (`/dev/shm/umbp_rowtable_<shared_name>_t<table>{m,r,a}`). They stay, with
   their rows, until a process opens the same table under the same name — which
   takes the cache over, warm — or until they are deleted by hand.
+- Sharers must see each other's pids: liveness is `kill(pid, 0)`, so processes
+  in different PID namespaces cannot share a cache. A creator that dies before
+  the header is ready makes every joiner wait 10 minutes and then fail.
+- Each cache is registered with the GPU runtime as one range. It is not
+  counted against the host-registration limit of the DRAM tier, and the kernel
+  may migrate its pages (compaction), which stalls the process's GPU queues.
+- Stamps are the request sequence number cut to 32 bits: a store serves fewer
+  than 2^32 requests.
 - Each store keeps one core busy in its request thread, plus one per directory
   with `busy_poll`.

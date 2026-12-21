@@ -153,6 +153,9 @@ class Store final : public RowTableStore {
     uint64_t key2[kBucketWays];
     uint32_t gen[kBucketWays];
     uint32_t job[kBucketWays];
+    // Odd while the way is being written, +2 per write: a way taken over by a
+    // newer job gets its keys back, so only this tells a reader the way changed.
+    uint32_t ver[kBucketWays];
   };
   BucketHead* Bucket(uint64_t key1) const {
     return reinterpret_cast<BucketHead*>(buckets_ + ((key1 >> 1) & (kBuckets - 1)) * bucket_bytes_);
@@ -678,14 +681,19 @@ void Store::RequestLoop() {
   int64_t last = 0;
   while (!stop_.load(std::memory_order_relaxed)) {
     const int64_t seq = meta_[0];
-    // Word 7 repeats the sequence number: both new means every word in between
-    // was written, whatever order the requester's stores land in.
+    // Word 7 repeats the sequence number.  The requester writes the eight words
+    // with one 64-byte store (one cache line): both words new tells a whole new
+    // header from the previous one.
     if (seq == last || meta_[7] != seq) {
       CpuRelax();
       continue;
     }
+    // The other words and the ids are read only once the header is new.
+    std::atomic_thread_fence(std::memory_order_acquire);
     last = seq;
-    last_seq_.store(seq, std::memory_order_relaxed);
+    // Before the request resolves anything: Unpin reads it under a set lock the
+    // request takes after this store.
+    last_seq_.store(seq, std::memory_order_release);
     Serve(seq);
   }
 }
@@ -810,7 +818,15 @@ void Store::Serve(int64_t seq) {
     misses_.fetch_add(miss.size() + takeover.size(), std::memory_order_relaxed);
     readahead_hits_.fetch_add(hits, std::memory_order_relaxed);
     if (expired) readahead_expired_.fetch_add(expired, std::memory_order_relaxed);
-    if (invalid) invalid_ids_.fetch_add(invalid, std::memory_order_relaxed);
+    if (invalid) {
+      const uint64_t add = static_cast<uint64_t>(invalid);
+      const uint64_t n = invalid_ids_.fetch_add(add, std::memory_order_relaxed) + add;
+      if (n == add || n / 100000 != (n - add) / 100000) {
+        MORI_UMBP_ERROR("[RowTable] request {}: {} row ids of table {} are past its {} rows; "
+                        "their slots are 0 [{} so far]",
+                        seq, invalid, table, geometry_.table_rows[table], n);
+      }
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     done_[table] = seq;
     if (trace_) {
@@ -882,6 +898,8 @@ bool Store::TakeResolved(const int64_t* ids, int32_t* slots, int64_t seq, bool* 
   PositionKeys(ids, &key1, &key2);
   BucketHead* b = Bucket(key1);
   for (size_t way = 0; way < kBucketWays; ++way) {
+    const uint32_t ver = __atomic_load_n(&b->ver[way], __ATOMIC_ACQUIRE);
+    if (ver & 1) continue;  // being written: resolved the ordinary way
     if (__atomic_load_n(&b->key[way], __ATOMIC_ACQUIRE) != key1 || b->key2[way] != key2) continue;
     const uint32_t job = b->job[way], gen = b->gen[way];
     if (job >= kResolvedJobs) continue;
@@ -901,10 +919,11 @@ bool Store::TakeResolved(const int64_t* ids, int32_t* slots, int64_t seq, bool* 
     }
     const int32_t* src = BucketSlots(b, way, cols_);
     for (int col = 0; col < cols_; ++col) slots[col] = src[col];
-    // The way was not rewritten under the copy, and its job still holds the
-    // rows.  A way taken over by a newer job keeps its keys: the job tells.
-    if (__atomic_load_n(&b->key[way], __ATOMIC_ACQUIRE) == key1 && b->key2[way] == key2 &&
-        b->gen[way] == gen && b->job[way] == job &&
+    // The way was not written during or since the reads above (its version is
+    // unchanged; a way taken over by a newer job gets its keys back, so the keys
+    // alone cannot tell), and its job still holds the rows.
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&b->ver[way], __ATOMIC_RELAXED) == ver &&
         held->gen.load(std::memory_order_seq_cst) == gen) {
       return true;
     }
@@ -925,7 +944,8 @@ Store::ResolvedJob* Store::AcquireResolvedJob(size_t* index) {
   job->gen.fetch_add(1, std::memory_order_seq_cst);
   // As used by the request being served now, or by the last one that took the
   // job's slots if that is later: a request that resolved a pinned row itself
-  // left no stamp of its own on it.
+  // left no stamp of its own on it.  Unpin raises it to the latest request seen
+  // under the set's lock, which covers requests that arrive during this loop.
   const uint32_t stamp = static_cast<uint32_t>(
       std::max<int64_t>(job->last_use.load(std::memory_order_seq_cst),
                         last_seq_.load(std::memory_order_relaxed) + 1));
@@ -936,7 +956,7 @@ Store::ResolvedJob* Store::AcquireResolvedJob(size_t* index) {
     auto pin = pin_count_.find(row);
     if (pin != pin_count_.end() && --pin->second == 0) {
       pin_count_.erase(pin);
-      caches_[0]->Unpin(row, stamp);
+      caches_[0]->Unpin(row, stamp, &last_seq_);
     }
   }
   job->positions = 0;
@@ -977,12 +997,17 @@ void Store::PublishResolved(size_t index, int64_t begin, int64_t end) {
       if (!live) use = way;
     }
     if (same && b->job[use] == index && b->gen[use] == gen) continue;  // this job's own entry
+    // One writer (this thread): odd version first, then the way, then even.
+    const uint32_t ver = __atomic_load_n(&b->ver[use], __ATOMIC_RELAXED);
+    __atomic_store_n(&b->ver[use], ver + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     __atomic_store_n(&b->key[use], uint64_t{2}, __ATOMIC_RELEASE);
     b->key2[use] = key2;
     b->gen[use] = gen;
     b->job[use] = static_cast<uint32_t>(index);
     std::memcpy(BucketSlots(b, use, cols_), slots, sizeof(int32_t) * cols_);
     __atomic_store_n(&b->key[use], key1, __ATOMIC_RELEASE);
+    __atomic_store_n(&b->ver[use], ver + 2, __ATOMIC_RELEASE);
   }
 }
 
@@ -1009,7 +1034,8 @@ bool Store::ReadaheadStep(int64_t last_seq) {
   const int table = static_cast<int>(job->first_table + job->j);
   RowCache& cache = *caches_[table];
   const uint64_t table_rows = geometry_.table_rows[table];
-  // The GPU may still gather from the slots of the last two requests.
+  // The slots of the latest request stay valid until the next one (row_table.h); read-ahead,
+  // which runs beside the request thread, leaves the one before it alone as well.
   const uint32_t protect = last_seq > 1 ? static_cast<uint32_t>(last_seq - 1) : 1u;
   ResolvedJob* resolved = nullptr;
   if (table == 0) {

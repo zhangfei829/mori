@@ -53,6 +53,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <set>
 #include <string>
 
 #include "umbp/local/row_table/row_table.h"
@@ -105,6 +107,17 @@ class RowCache {
       names_[i] = shared_ ? "/umbp_rowtable_" + shared_name + "_t" + std::to_string(table) + kPart[i]
                           : std::string();
     }
+    // Two stores of one process under one index pass the pid check below and would release
+    // each other's locks and stamps.
+    if (shared_) {
+      const std::string key = names_[0] + "#" + std::to_string(sharer_);
+      if (!HeldInProcess(key, true)) {
+        *error = "shared row cache " + names_[0] + ": sharer index " + std::to_string(sharer_) +
+                 " is already open in this process";
+        return false;
+      }
+      held_key_ = key;
+    }
 
     char* meta = static_cast<char*>(Map(names_[0], meta_bytes_, &created_, error));
     if (!meta) return false;
@@ -122,6 +135,7 @@ class RowCache {
       hdr_->row_bytes = row_bytes_;
       hdr_->aux_bytes = aux_bytes_;
       hdr_->identity = identity;
+      hdr_->pid[sharer_].store(static_cast<int32_t>(getpid()));
     } else {
       // The creating process fills the header in, then maps the row areas.
       for (int i = 0; i < 600000 && !hdr_->ready.load(std::memory_order_acquire); ++i) usleep(1000);
@@ -137,15 +151,17 @@ class RowCache {
                  "/dev/shm, or sharers that disagree on cache_rows / max_positions / cols)";
         return false;
       }
-      // Two live processes under one index would release each other's locks.
-      const int32_t holder = hdr_->pid[sharer_].load();
-      if (holder != static_cast<int32_t>(getpid()) && Alive(holder)) {
+      // Two live processes under one index would release each other's locks. Two processes
+      // that both find the index free race on the compare-exchange; only one of them wins.
+      const int32_t self = static_cast<int32_t>(getpid());
+      int32_t holder = hdr_->pid[sharer_].load();
+      if (holder != self &&
+          (Alive(holder) || !hdr_->pid[sharer_].compare_exchange_strong(holder, self))) {
         *error = "shared row cache " + names_[0] + ": sharer index " + std::to_string(sharer_) +
                  " is already held by process " + std::to_string(holder);
         return false;
       }
     }
-    hdr_->pid[sharer_].store(static_cast<int32_t>(getpid()));
     owner_ = true;
     bool ignored = false;
     rows_ = static_cast<char*>(Map(names_[1], rows_bytes_, &ignored, error));
@@ -191,6 +207,8 @@ class RowCache {
     if (rows_) munmap(rows_, rows_bytes_);
     if (aux_) munmap(aux_, aux_map_bytes_);
     meta_ = rows_ = aux_ = nullptr;
+    if (!held_key_.empty()) HeldInProcess(held_key_, false);
+    held_key_.clear();
   }
 
   char* rows() const { return rows_; }
@@ -266,11 +284,17 @@ class RowCache {
   }
 
   // An entry this sharer pinned goes back to the ordinary rule, as last used by
-  // `stamp`.
-  void Unpin(uint64_t row, uint32_t stamp) {
+  // `stamp`, or by the request after the latest one seen under the set lock
+  // (`latest`, if given) if that is later: a request that resolved the pinned
+  // entry left no stamp of its own on it, and it took the same lock after
+  // publishing its sequence number.
+  void Unpin(uint64_t row, uint32_t stamp, const std::atomic<int64_t>* latest = nullptr) {
     const uint64_t key = row + 1;
     const uint64_t set = SetOf(row);
     LockSet(set);
+    if (latest) {
+      stamp = std::max(stamp, static_cast<uint32_t>(latest->load(std::memory_order_acquire) + 1));
+    }
     Entry* way = &entries_[set * kWays];
     for (int i = 0; i < kWays; ++i) {
       if (way[i].key == key && way[i].stamp[sharer_] == kPinned) way[i].stamp[sharer_] = stamp;
@@ -434,11 +458,23 @@ class RowCache {
     return in_use || (mark != 0 && mark != kFailedMark);
   }
 
+  // The shared indexes this process has open (claim = true adds `key`, false removes it).
+  static bool HeldInProcess(const std::string& key, bool claim) {
+    static std::mutex mu;
+    static std::set<std::string> held;
+    std::lock_guard<std::mutex> lock(mu);
+    if (claim) return held.insert(key).second;
+    held.erase(key);
+    return true;
+  }
+
   // This sharer index joins an existing cache: whatever an earlier process with
   // the same index left behind is released.  Its locks first (it cannot hold
   // them any more), then per set its stamps -- its sequence numbers start over,
   // so old ones would read as in use for ever -- and the rows it never finished
   // reading, which become failed reads for whoever was handed their slots.
+  // Only this index: what a dead process left under another index stays until
+  // that index is opened again (its set locks are taken over by LockSet).
   void Recover() {
     for (uint64_t set = 0; set < sets_; ++set) {
       uint8_t mine = Owner();
@@ -473,6 +509,7 @@ class RowCache {
   char* rows_ = nullptr;
   char* aux_ = nullptr;
   std::string names_[3];
+  std::string held_key_;  // this cache's entry in HeldInProcess
   std::atomic<uint64_t> overflow_next_{0};
 };
 
