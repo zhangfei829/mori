@@ -120,7 +120,8 @@ class Writer final : public RowTableWriter {
       for (uint64_t r = 0; r < n; ++r) {
         char* dst = buffer_.data() + r * row_total;
         std::memcpy(dst, src_rows + (done + r) * row_bytes_, row_bytes_);
-        if (aux_bytes_) std::memcpy(dst + row_bytes_, src_aux + (done + r) * aux_bytes_, aux_bytes_);
+        if (aux_bytes_)
+          std::memcpy(dst + row_bytes_, src_aux + (done + r) * aux_bytes_, aux_bytes_);
       }
       const uint64_t object = (first_row + done) / rows_per_object_;
       if (!tiers_[object % tiers_.size()]->Write(row_table::ObjectKey(table, object),

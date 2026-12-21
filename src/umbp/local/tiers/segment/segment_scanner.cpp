@@ -40,8 +40,7 @@ namespace fs = std::filesystem;
 namespace mori::umbp::segment {
 
 bool Scanner::ScanDisk(const std::string& dir, StorageIoDriver& io_driver, Index& index,
-                       std::string* error_message, int extra_open_flags,
-                       bool read_only) const {
+                       std::string* error_message, int extra_open_flags, bool read_only) const {
   index.ResetMetadata();
 
   std::vector<uint64_t> ids;
@@ -65,8 +64,8 @@ bool Scanner::ScanDisk(const std::string& dir, StorageIoDriver& io_driver, Index
     Meta seg;
     seg.id = sid;
     seg.path = dir + "/" + BuildFileName(sid);
-    seg.fd = open(seg.path.c_str(), (read_only ? O_RDONLY : O_RDWR | O_CREAT) | extra_open_flags,
-                  0644);
+    seg.fd =
+        open(seg.path.c_str(), (read_only ? O_RDONLY : O_RDWR | O_CREAT) | extra_open_flags, 0644);
     if (seg.fd < 0) {
       if (error_message) *error_message = "failed to open segment " + seg.path;
       return false;

@@ -104,8 +104,9 @@ class RowCache {
     aux_map_bytes_ = aux_bytes_ ? RoundHuge(slots() * aux_bytes_) : 0;
     static const char* const kPart[3] = {"m", "r", "a"};
     for (int i = 0; i < 3; ++i) {
-      names_[i] = shared_ ? "/umbp_rowtable_" + shared_name + "_t" + std::to_string(table) + kPart[i]
-                          : std::string();
+      names_[i] = shared_
+                      ? "/umbp_rowtable_" + shared_name + "_t" + std::to_string(table) + kPart[i]
+                      : std::string();
     }
     // Two stores of one process under one index pass the pid check below and would release
     // each other's locks and stamps.
@@ -256,11 +257,10 @@ class RowCache {
         if (!InUse(way[victim])) break;
       }
       if (victim < 0) {
-        slot = readahead
-                   ? kNoSlot
-                   : static_cast<uint32_t>(
-                         cache_rows_ + sharer_ * overflow_ +
-                         overflow_next_.fetch_add(1, std::memory_order_relaxed) % overflow_);
+        slot = readahead ? kNoSlot
+                         : static_cast<uint32_t>(
+                               cache_rows_ + sharer_ * overflow_ +
+                               overflow_next_.fetch_add(1, std::memory_order_relaxed) % overflow_);
       } else {
         Entry fresh{};
         fresh.key = key;
@@ -401,7 +401,7 @@ class RowCache {
         *error = "row cache: cannot open " + name + ": " + strerror(errno);
         return nullptr;
       }
-      struct stat st {};
+      struct stat st{};
       // The creating process sizes it right after creating it.
       for (int i = 0; i < 10000; ++i) {
         if (fstat(fd, &st) == 0 && static_cast<size_t>(st.st_size) >= bytes) break;
@@ -487,8 +487,7 @@ class RowCache {
       for (int i = 0; i < kWays; ++i) {
         way[i].stamp[sharer_] = 0;
         uint8_t mine = Owner();
-        loading_[way[i].slot].compare_exchange_strong(mine, kFailedMark,
-                                                      std::memory_order_acq_rel);
+        loading_[way[i].slot].compare_exchange_strong(mine, kFailedMark, std::memory_order_acq_rel);
       }
       UnlockSet(set);
     }

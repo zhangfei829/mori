@@ -136,8 +136,8 @@ class Store final : public RowTableStore {
   // A position published again by a newer job is moved over to it, so the
   // entry lives as long as the newest job holding those rows.
   struct ResolvedJob {
-    std::vector<int64_t> ids;    // [positions, cols], table 0
-    std::vector<int32_t> slots;  // [positions, cols]; kNoSlot = not resolved
+    std::vector<int64_t> ids;     // [positions, cols], table 0
+    std::vector<int32_t> slots;   // [positions, cols]; kNoSlot = not resolved
     std::vector<uint8_t> pinned;  // [positions, cols]; 1 = counted in pin_count_
     std::atomic<uint32_t> gen{1};
     std::atomic<int64_t> last_use{0};
@@ -243,8 +243,9 @@ bool Store::Init(const RowTableConfig& config, std::string* error) {
   n_dirs_ = config.dirs.size();
   if (n_dirs_ == 0 || cols_ <= 0 || config.max_positions <= 0 ||
       config.cache_rows < static_cast<uint64_t>(RowCache::kWays) || config.readahead_tables < 1) {
-    *error = "row table: dirs, cols, max_positions, cache_rows (>= 8) and readahead_tables "
-             "(>= 1) must all be set";
+    *error =
+        "row table: dirs, cols, max_positions, cache_rows (>= 8) and readahead_tables "
+        "(>= 1) must all be set";
     return false;
   }
   if (!config.shared_name.empty() && (config.sharer < 0 || config.sharer >= kRowTableMaxSharers)) {
@@ -354,8 +355,8 @@ bool Store::LoadManifest(std::string* error) {
                m.head.row_bytes != first.head.row_bytes ||
                m.head.aux_bytes != first.head.aux_bytes ||
                m.head.rows_per_object != first.head.rows_per_object) {
-      *error = "row table: " + config_.dirs[d] + " belongs to a different table than " +
-               config_.dirs[0];
+      *error =
+          "row table: " + config_.dirs[d] + " belongs to a different table than " + config_.dirs[0];
       return false;
     }
   }
@@ -607,15 +608,17 @@ void Store::ReadTier(int table, size_t tier_index, const std::vector<RowRead>& r
       staged.push_back({window + (base - lo), rows[i], static_cast<uint32_t>(k)});
       used += hi - lo;
     }
-    const std::vector<bool> ok = tiers_[tier_index]->ReadBatchRangesIntoPtr(keys, dst, size, offset);
+    const std::vector<bool> ok =
+        tiers_[tier_index]->ReadBatchRangesIntoPtr(keys, dst, size, offset);
     auto fail = [&](const Staged& s) {
       cache.Failed(s.row.slot);
       if (failed_slots) failed_slots->push_back(s.row.slot);
       const uint64_t n = failed_reads_.fetch_add(1, std::memory_order_relaxed) + 1;
       if (n <= 16 || n % 100000 == 0) {
-        MORI_UMBP_ERROR("[RowTable] {}: reading row {} of table {} (object {}) failed; the "
-                        "request it was read for gets undefined bytes [{} so far]",
-                        config_.dirs[tier_index % n_dirs_], s.row.row, table, keys[s.key], n);
+        MORI_UMBP_ERROR(
+            "[RowTable] {}: reading row {} of table {} (object {}) failed; the "
+            "request it was read for gets undefined bytes [{} so far]",
+            config_.dirs[tier_index % n_dirs_], s.row.row, table, keys[s.key], n);
       }
     };
     for (const Staged& s : staged) {
@@ -758,9 +761,10 @@ void Store::Serve(int64_t seq) {
     // rows, and the requester's wait runs into its own limit instead.
     const uint64_t n = bad_requests_.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 16) {
-      MORI_UMBP_ERROR("[RowTable] request {} does not fit: positions {} (max {}), tables {}..{} "
-                      "of {}; not served",
-                      seq, positions, config_.max_positions, first, first + k - 1, n_tables_);
+      MORI_UMBP_ERROR(
+          "[RowTable] request {} does not fit: positions {} (max {}), tables {}..{} "
+          "of {}; not served",
+          seq, positions, config_.max_positions, first, first + k - 1, n_tables_);
     }
     return;
   }
@@ -781,8 +785,8 @@ void Store::Serve(int64_t seq) {
     std::vector<Part> part(parts);
     auto slice = [&](size_t p) {
       const int64_t at = static_cast<int64_t>(p);
-      ResolvePositions(table, j, k, positions * at / parts, positions * (at + 1) / parts,
-                       positions, stamp, &part[p]);
+      ResolvePositions(table, j, k, positions * at / parts, positions * (at + 1) / parts, positions,
+                       stamp, &part[p]);
     };
     if (parts == 1) {
       slice(0);
@@ -822,9 +826,10 @@ void Store::Serve(int64_t seq) {
       const uint64_t add = static_cast<uint64_t>(invalid);
       const uint64_t n = invalid_ids_.fetch_add(add, std::memory_order_relaxed) + add;
       if (n == add || n / 100000 != (n - add) / 100000) {
-        MORI_UMBP_ERROR("[RowTable] request {}: {} row ids of table {} are past its {} rows; "
-                        "their slots are 0 [{} so far]",
-                        seq, invalid, table, geometry_.table_rows[table], n);
+        MORI_UMBP_ERROR(
+            "[RowTable] request {}: {} row ids of table {} are past its {} rows; "
+            "their slots are 0 [{} so far]",
+            seq, invalid, table, geometry_.table_rows[table], n);
       }
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -946,9 +951,9 @@ Store::ResolvedJob* Store::AcquireResolvedJob(size_t* index) {
   // job's slots if that is later: a request that resolved a pinned row itself
   // left no stamp of its own on it.  Unpin raises it to the latest request seen
   // under the set's lock, which covers requests that arrive during this loop.
-  const uint32_t stamp = static_cast<uint32_t>(
-      std::max<int64_t>(job->last_use.load(std::memory_order_seq_cst),
-                        last_seq_.load(std::memory_order_relaxed) + 1));
+  const uint32_t stamp =
+      static_cast<uint32_t>(std::max<int64_t>(job->last_use.load(std::memory_order_seq_cst),
+                                              last_seq_.load(std::memory_order_relaxed) + 1));
   const size_t used = static_cast<size_t>(job->positions) * cols_;
   for (size_t at = 0; at < used; ++at) {
     if (!job->pinned[at]) continue;

@@ -231,7 +231,8 @@ TEST(RowTable, RequestsReturnTheRowsWritten) {
   }
   // One table of a request, and the last rows of a table (a short last object).
   std::vector<int64_t> tail(cols);
-  for (int col = 0; col < cols; ++col) tail[col] = static_cast<int64_t>(shape.table_rows[1]) - 1 - col;
+  for (int col = 0; col < cols; ++col)
+    tail[col] = static_cast<int64_t>(shape.table_rows[1]) - 1 - col;
   ASSERT_TRUE(req.Post(tail, 1, 1, 1));
   req.ExpectRows(tail, 0);
 
@@ -386,7 +387,8 @@ TEST(RowTable, RowsOfALiveReadAheadSurviveTheRetirementOfAnother) {
   std::vector<int64_t> first(positions * cols), second(positions * cols);
   for (int64_t p = 0; p < positions; ++p) {
     for (int col = 0; col < cols; ++col) first[p * cols + col] = static_cast<int64_t>(rng() % 2000);
-    for (int col = 0; col < cols; ++col) second[p * cols + col] = first[p * cols + (col + 1) % cols];
+    for (int col = 0; col < cols; ++col)
+      second[p * cols + col] = first[p * cols + (col + 1) % cols];
   }
   ASSERT_TRUE(store->Prefetch(first.data(), positions, 0, 1));
   drain();
@@ -676,9 +678,8 @@ TEST(SsdTierReadOnly, RefusesADirectoryWithNothingToRead) {
   EXPECT_THROW(SSDTier(dirs[0], cfg.capacity_bytes, cfg, SSDAccessMode::ReadOnly),
                std::runtime_error);
   EXPECT_TRUE(fs::is_empty(dirs[0])) << "a refused open leaves nothing behind";
-  EXPECT_THROW(
-      SSDTier(dirs[0] + "/missing", cfg.capacity_bytes, cfg, SSDAccessMode::ReadOnly),
-      std::runtime_error);
+  EXPECT_THROW(SSDTier(dirs[0] + "/missing", cfg.capacity_bytes, cfg, SSDAccessMode::ReadOnly),
+               std::runtime_error);
   EXPECT_FALSE(fs::exists(dirs[0] + "/missing"));
   RemoveDirs(dirs);
 }

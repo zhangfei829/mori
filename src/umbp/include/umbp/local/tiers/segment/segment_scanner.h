@@ -36,8 +36,7 @@ class Scanner {
   // issued in aligned kRecordAlign blocks so they are legal on such an fd.
   // `read_only` opens the segments O_RDONLY and creates nothing.
   bool ScanDisk(const std::string& dir, StorageIoDriver& io_driver, Index& index,
-                std::string* error_message, int extra_open_flags = 0,
-                bool read_only = false) const;
+                std::string* error_message, int extra_open_flags = 0, bool read_only = false) const;
 };
 
 }  // namespace mori::umbp::segment

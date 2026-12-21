@@ -168,8 +168,7 @@ SSDTier::SSDTier(const std::string& dir, size_t capacity, const UMBPSsdConfig& s
         if (kv.second.fd >= 0) close(kv.second.fd);
         kv.second.fd = -1;
       }
-      throw std::runtime_error("SSDTier: " + dir_ +
-                               " holds no readable segment to open read-only");
+      throw std::runtime_error("SSDTier: " + dir_ + " holds no readable segment to open read-only");
     }
     for (const auto& kv : index_.Segments()) {
       const auto& seg = kv.second;
@@ -488,8 +487,8 @@ void SSDTier::SetRetiredFileHook(std::function<void(int fd)> on_close,
 
 bool SSDTier::ScanDiskLocked() {
   std::string error_message;
-  bool ok = scanner_.ScanDisk(dir_, *io_driver_, index_, &error_message, SegmentOpenFlags(),
-                              read_only());
+  bool ok =
+      scanner_.ScanDisk(dir_, *io_driver_, index_, &error_message, SegmentOpenFlags(), read_only());
   index_.RecomputeDiskBytes();  // the scanner sets segment cursors directly
   if (!ok) MORI_UMBP_ERROR("[SSDTier] {}: scan failed: {}", dir_, error_message);
   return ok;

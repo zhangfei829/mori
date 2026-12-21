@@ -125,8 +125,10 @@ void RegisterMoriUmbpRowTable(py::module_& m) {
              return PyRowTableStore{std::move(store)};
            }),
            py::arg("config"))
-      .def_property_readonly("geometry", [](PyRowTableStore& self) { return self.get().geometry(); })
-      .def_property_readonly("pointers", [](PyRowTableStore& self) { return self.get().pointers(); })
+      .def_property_readonly("geometry",
+                             [](PyRowTableStore& self) { return self.get().geometry(); })
+      .def_property_readonly("pointers",
+                             [](PyRowTableStore& self) { return self.get().pointers(); })
       .def_property_readonly("table_slots",
                              [](PyRowTableStore& self) { return self.get().table_slots(); })
       .def(
