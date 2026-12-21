@@ -101,6 +101,7 @@ void RegisterMoriUmbpRowTable(py::module_& m) {
       .def_readonly("lookups", &RowTableStats::lookups)
       .def_readonly("misses", &RowTableStats::misses)
       .def_readonly("readahead_hits", &RowTableStats::readahead_hits)
+      .def_readonly("readahead_expired", &RowTableStats::readahead_expired)
       .def_readonly("readahead_rows", &RowTableStats::readahead_rows)
       .def_readonly("readahead_reads", &RowTableStats::readahead_reads)
       .def_readonly("readahead_dropped", &RowTableStats::readahead_dropped)
@@ -130,13 +131,16 @@ void RegisterMoriUmbpRowTable(py::module_& m) {
                              [](PyRowTableStore& self) { return self.get().table_slots(); })
       .def(
           "prefetch_ptr",
-          [](PyRowTableStore& self, uintptr_t ids, int64_t positions, int first_table, int k) {
+          [](PyRowTableStore& self, uintptr_t ids, int64_t positions, int first_table, int k,
+             bool urgent) {
             return self.get().Prefetch(reinterpret_cast<const int64_t*>(ids), positions,
-                                       first_table, k);
+                                       first_table, k, urgent);
           },
           py::arg("ids"), py::arg("positions"), py::arg("first_table"), py::arg("k"),
+          py::arg("urgent") = false,
           "Queue int64 ids [positions, k, cols] at host address `ids` (copied) for read-ahead. "
-          "False when the queue is full or the shape does not fit.")
+          "An urgent job (ids the next request needs) goes behind the job in progress and the "
+          "urgent jobs before it. False when the queue is full or the shape does not fit.")
       .def("stats", [](PyRowTableStore& self) { return self.get().Stats(); })
       .def(
           "close",

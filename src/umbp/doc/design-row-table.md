@@ -107,6 +107,19 @@ ids). A large request finds its positions there and takes the slots without
 touching the cache; this is what keeps a prefill batch of tens of thousands of
 ids inside the deadline, where resolving alone would not fit.
 
+The slots of the last 16 jobs are kept; reusing a job's ring entry retires
+what it published. Positions repeat a lot across jobs (a position's ids hash
+the last few tokens), so a position published again by a newer job is moved
+over to that job: it then stays published as long as the newest job holding
+its rows, not the first. A request that finds a position's ids under a retired
+job counts it in `Stats().readahead_expired` and resolves it the ordinary way.
+
+Jobs run in the order queued, except urgent ones (`Prefetch(..., urgent)`:
+the ids the next request needs): they go behind the job in progress and the
+urgent jobs before them, so a job for later never stands in front of one for
+now. Urgent jobs have a queue bound of their own. The store logs its
+`Stats()` when it is closed.
+
 ### Failing loudly
 
 The SSD tier degrades silently in ways that cost 5–30× here, so `Open()`

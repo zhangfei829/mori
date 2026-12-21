@@ -84,7 +84,8 @@ class Store final : public RowTableStore {
   const RowTablePointers& pointers() const override { return pointers_; }
   uint64_t table_slots() const override { return caches_.empty() ? 0 : caches_[0]->slots(); }
 
-  bool Prefetch(const int64_t* ids, int64_t positions, int first_table, int k) override;
+  bool Prefetch(const int64_t* ids, int64_t positions, int first_table, int k,
+                bool urgent) override;
   RowTableStats Stats() const override;
 
  private:
@@ -112,7 +113,7 @@ class Store final : public RowTableStore {
   struct Part {
     std::vector<RowRead> miss;
     std::vector<RowRead> pending;
-    int64_t lookups = 0, readahead_hits = 0, invalid = 0;
+    int64_t lookups = 0, readahead_hits = 0, readahead_expired = 0, invalid = 0;
   };
   void RequestLoop();
   void Serve(int64_t seq);
@@ -126,10 +127,14 @@ class Store final : public RowTableStore {
     int64_t at = 0, j = 0;  // cursor: position `at` of table index j
     size_t ring_index = 0;
     bool published = false;
+    bool urgent = false;
+    bool started = false;  // under queue_mu_; a started job stays first in the queue
   };
   // Slots resolved by read-ahead, kept per job.  Jobs live in a small ring;
   // reusing a ring entry bumps its generation, which invalidates what it
   // published (readers re-check it around their copy), then unpins its rows.
+  // A position published again by a newer job is moved over to it, so the
+  // entry lives as long as the newest job holding those rows.
   struct ResolvedJob {
     std::vector<int64_t> ids;    // [positions, cols], table 0
     std::vector<int32_t> slots;  // [positions, cols]; kNoSlot = not resolved
@@ -156,7 +161,7 @@ class Store final : public RowTableStore {
     return reinterpret_cast<int32_t*>(b + 1) + way * cols;
   }
   void PositionKeys(const int64_t* ids, uint64_t* key1, uint64_t* key2) const;
-  bool TakeResolved(const int64_t* ids, int32_t* slots, int64_t seq);
+  bool TakeResolved(const int64_t* ids, int32_t* slots, int64_t seq, bool* expired);
   ResolvedJob* AcquireResolvedJob(size_t* index);
   void PublishResolved(size_t index, int64_t begin, int64_t end);
   void ReadaheadLoop();
@@ -205,7 +210,10 @@ class Store final : public RowTableStore {
 
   std::thread readahead_thread_;
   mutable std::mutex queue_mu_;
-  std::deque<ReadaheadJob> queue_;
+  // Jobs by pointer: the read-ahead thread works on the first one without the
+  // lock while an urgent job is inserted behind it.
+  std::deque<std::unique_ptr<ReadaheadJob>> queue_;
+  size_t urgent_waiting_ = 0;  // urgent jobs not started yet, right after the started one
   std::atomic<int64_t> last_seq_{0};
   std::unique_ptr<ResolvedJob> ring_[kResolvedJobs];
   // Table-0 rows pinned by this store's read-ahead, with the number of ring
@@ -218,8 +226,8 @@ class Store final : public RowTableStore {
 
   FILE* trace_ = nullptr;
   std::atomic<uint64_t> requests_{0}, lookups_{0}, misses_{0}, readahead_hits_{0},
-      readahead_rows_{0}, readahead_reads_{0}, readahead_dropped_{0}, prefetch_rejected_{0},
-      invalid_ids_{0}, failed_reads_{0}, bad_requests_{0};
+      readahead_expired_{0}, readahead_rows_{0}, readahead_reads_{0}, readahead_dropped_{0},
+      prefetch_rejected_{0}, invalid_ids_{0}, failed_reads_{0}, bad_requests_{0};
 };
 
 // ---------------------------------------------------------------------------
@@ -509,8 +517,16 @@ void Store::Shutdown() {
   FutexWakeAll(&reader_gen_);
   for (auto& t : readers_) t.join();
   if (readahead_thread_.joinable()) readahead_thread_.join();
-  // Nothing of this process may keep a shared entry in use after it is gone.
   if (!caches_.empty()) {
+    const RowTableStats s = Stats();
+    MORI_UMBP_INFO(
+        "[RowTable] close: {} requests, {} ids looked up, {} read by requests; read-ahead: {} "
+        "positions taken, {} found retired, {} ids resolved, {} read, {} given up, {} calls "
+        "refused; {} invalid ids, {} failed reads, {} requests refused",
+        s.requests, s.lookups, s.misses, s.readahead_hits, s.readahead_expired, s.readahead_rows,
+        s.readahead_reads, s.readahead_dropped, s.prefetch_rejected, s.invalid_ids, s.failed_reads,
+        s.bad_requests);
+    // Nothing of this process may keep a shared entry in use after it is gone.
     for (const auto& pin : pin_count_) caches_[0]->Unpin(pin.first, 0);
   }
   pin_count_.clear();
@@ -691,11 +707,13 @@ void Store::ResolvePositions(int table, int64_t j, int64_t k, int64_t begin, int
         const char* b = reinterpret_cast<const char*>(Bucket(key1));
         for (size_t i = 0; i < bucket_bytes_; i += 64) __builtin_prefetch(b + i);
       }
-      if (ids[0] >= 0 && TakeResolved(ids, slots, static_cast<int64_t>(stamp))) {
+      bool expired = false;
+      if (ids[0] >= 0 && TakeResolved(ids, slots, static_cast<int64_t>(stamp), &expired)) {
         out->lookups += cols_;
         ++out->readahead_hits;
         continue;
       }
+      if (expired) ++out->readahead_expired;
     }
     if (p + 1 < end) {
       for (int col = 0; col < cols_; ++col) {
@@ -765,12 +783,13 @@ void Store::Serve(int64_t seq) {
     }
     miss.clear();
     pending.clear();
-    int64_t lookups = 0, hits = 0, invalid = 0;
+    int64_t lookups = 0, hits = 0, expired = 0, invalid = 0;
     for (Part& o : part) {
       miss.insert(miss.end(), o.miss.begin(), o.miss.end());
       pending.insert(pending.end(), o.pending.begin(), o.pending.end());
       lookups += o.lookups;
       hits += o.readahead_hits;
+      expired += o.readahead_expired;
       invalid += o.invalid;
     }
     const double read_begin = NowUs();
@@ -790,6 +809,7 @@ void Store::Serve(int64_t seq) {
     lookups_.fetch_add(lookups, std::memory_order_relaxed);
     misses_.fetch_add(miss.size() + takeover.size(), std::memory_order_relaxed);
     readahead_hits_.fetch_add(hits, std::memory_order_relaxed);
+    if (expired) readahead_expired_.fetch_add(expired, std::memory_order_relaxed);
     if (invalid) invalid_ids_.fetch_add(invalid, std::memory_order_relaxed);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     done_[table] = seq;
@@ -810,23 +830,35 @@ void Store::Serve(int64_t seq) {
 // Read-ahead
 // ---------------------------------------------------------------------------
 
-bool Store::Prefetch(const int64_t* ids, int64_t positions, int first_table, int k) {
+bool Store::Prefetch(const int64_t* ids, int64_t positions, int first_table, int k, bool urgent) {
   if (!ids || positions < 1 || positions > config_.max_positions || first_table < 0 || k < 1 ||
       first_table + k > n_tables_) {
     prefetch_rejected_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
-  ReadaheadJob job;
-  job.ids.assign(ids, ids + static_cast<size_t>(positions) * k * cols_);
-  job.positions = positions;
-  job.k = k;
-  job.first_table = first_table;
+  auto job = std::make_unique<ReadaheadJob>();
+  job->ids.assign(ids, ids + static_cast<size_t>(positions) * k * cols_);
+  job->positions = positions;
+  job->k = k;
+  job->first_table = first_table;
+  job->urgent = urgent;
   std::lock_guard<std::mutex> lock(queue_mu_);
-  if (queue_.size() >= kReadaheadQueue) {
+  // Urgent jobs are bounded on their own: a queue full of jobs for later must
+  // not refuse the one needed next.
+  if ((urgent ? urgent_waiting_ : queue_.size()) >= kReadaheadQueue) {
     prefetch_rejected_.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
-  queue_.push_back(std::move(job));
+  if (urgent) {
+    // Behind the job in progress, which keeps the first place, and behind the
+    // urgent jobs queued before this one.
+    const bool in_progress = !queue_.empty() && queue_.front()->started;
+    queue_.insert(queue_.begin() + static_cast<std::ptrdiff_t>(in_progress + urgent_waiting_),
+                  std::move(job));
+    ++urgent_waiting_;
+  } else {
+    queue_.push_back(std::move(job));
+  }
   return true;
 }
 
@@ -843,8 +875,9 @@ void Store::PositionKeys(const int64_t* ids, uint64_t* key1, uint64_t* key2) con
 }
 
 // The request side: the slots of the position with these table-0 ids, if a
-// read-ahead holds them.
-bool Store::TakeResolved(const int64_t* ids, int32_t* slots, int64_t seq) {
+// read-ahead holds them.  *expired: the ids were published by a job that has
+// been retired since (and by no newer one).
+bool Store::TakeResolved(const int64_t* ids, int32_t* slots, int64_t seq, bool* expired) {
   uint64_t key1, key2;
   PositionKeys(ids, &key1, &key2);
   BucketHead* b = Bucket(key1);
@@ -853,18 +886,26 @@ bool Store::TakeResolved(const int64_t* ids, int32_t* slots, int64_t seq) {
     const uint32_t job = b->job[way], gen = b->gen[way];
     if (job >= kResolvedJobs) continue;
     ResolvedJob* held = ring_[job].get();
-    if (!held || held->gen.load(std::memory_order_acquire) != gen) continue;
+    if (!held || held->gen.load(std::memory_order_acquire) != gen) {
+      *expired = true;
+      continue;
+    }
     // Marked in use before the generation is checked again: a reuse of the job
     // then unpins its rows with this stamp, so they stay in use for this request.
     if (held->last_use.load(std::memory_order_relaxed) != seq) {
       held->last_use.store(seq, std::memory_order_seq_cst);
     }
-    if (held->gen.load(std::memory_order_seq_cst) != gen) continue;
+    if (held->gen.load(std::memory_order_seq_cst) != gen) {
+      *expired = true;
+      continue;
+    }
     const int32_t* src = BucketSlots(b, way, cols_);
     for (int col = 0; col < cols_; ++col) slots[col] = src[col];
-    // The way was not rewritten under the copy, and its job still holds the rows.
+    // The way was not rewritten under the copy, and its job still holds the
+    // rows.  A way taken over by a newer job keeps its keys: the job tells.
     if (__atomic_load_n(&b->key[way], __ATOMIC_ACQUIRE) == key1 && b->key2[way] == key2 &&
-        b->gen[way] == gen && held->gen.load(std::memory_order_seq_cst) == gen) {
+        b->gen[way] == gen && b->job[way] == job &&
+        held->gen.load(std::memory_order_seq_cst) == gen) {
       return true;
     }
   }
@@ -918,16 +959,24 @@ void Store::PublishResolved(size_t index, int64_t begin, int64_t end) {
     uint64_t key1, key2;
     PositionKeys(ids, &key1, &key2);
     BucketHead* b = Bucket(key1);
-    size_t use = (key1 >> 40) & (kBucketWays - 1);  // a bucket of live entries: this way goes
-    bool present = false;
+    // The way holding these ids already, live or retired: this job takes it
+    // over, so the position stays published as long as the newest job holding
+    // its rows (the job being read ahead is always the newest).  Else a free
+    // way, else, in a bucket of live entries, this one.
+    size_t use = (key1 >> 40) & (kBucketWays - 1);
+    bool same = false;
     for (size_t way = kBucketWays; way-- > 0;) {
       const uint64_t key = __atomic_load_n(&b->key[way], __ATOMIC_ACQUIRE);
+      if (key == key1 && b->key2[way] == key2) {
+        use = way;
+        same = true;
+        break;
+      }
       const bool live = key != 0 && b->job[way] < kResolvedJobs && ring_[b->job[way]] &&
                         ring_[b->job[way]]->gen.load() == b->gen[way];
-      if (live && key == key1 && b->key2[way] == key2) present = true;
       if (!live) use = way;
     }
-    if (present) continue;
+    if (same && b->job[use] == index && b->gen[use] == gen) continue;  // this job's own entry
     __atomic_store_n(&b->key[use], uint64_t{2}, __ATOMIC_RELEASE);
     b->key2[use] = key2;
     b->gen[use] = gen;
@@ -949,7 +998,13 @@ bool Store::ReadaheadStep(int64_t last_seq) {
   {
     std::lock_guard<std::mutex> lock(queue_mu_);
     if (queue_.empty()) return false;
-    job = &queue_.front();  // stays valid: only this thread pops
+    // Stays first, and valid, until this thread pops it: nothing is inserted
+    // in front of a started job.
+    job = queue_.front().get();
+    if (!job->started) {
+      job->started = true;
+      if (job->urgent) --urgent_waiting_;
+    }
   }
   const int table = static_cast<int>(job->first_table + job->j);
   RowCache& cache = *caches_[table];
@@ -1054,6 +1109,7 @@ RowTableStats Store::Stats() const {
   s.lookups = lookups_.load(std::memory_order_relaxed);
   s.misses = misses_.load(std::memory_order_relaxed);
   s.readahead_hits = readahead_hits_.load(std::memory_order_relaxed);
+  s.readahead_expired = readahead_expired_.load(std::memory_order_relaxed);
   s.readahead_rows = readahead_rows_.load(std::memory_order_relaxed);
   s.readahead_reads = readahead_reads_.load(std::memory_order_relaxed);
   s.readahead_dropped = readahead_dropped_.load(std::memory_order_relaxed);

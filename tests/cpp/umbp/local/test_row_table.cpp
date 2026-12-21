@@ -415,6 +415,115 @@ TEST(RowTable, RowsOfALiveReadAheadSurviveTheRetirementOfAnother) {
   RemoveDirs(dirs);
 }
 
+void DrainReadAhead(RowTableStore* store) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (store->Stats().readahead_queued != 0) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "read-ahead did not finish";
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+// Two jobs over the same positions: the positions stay published while the
+// newer job is held, whatever became of the job that published them first.
+TEST(RowTable, PositionsReadAheadAgainOutliveTheFirstJob) {
+  Shape shape;
+  shape.table_rows = {20000};
+  const auto dirs = MakeDirs("republish", 2);
+  WriteTable(dirs, shape);
+  std::string error;
+  const int cols = 8;
+  const int64_t positions = 1100;  // positions * cols is past the large-request threshold
+  auto store =
+      RowTableStore::Open(BaseConfig(dirs, cols, static_cast<int>(positions), 65536), &error);
+  ASSERT_NE(store, nullptr) << error;
+  Requester req(store.get(), shape, cols);
+  std::mt19937_64 rng(11);
+  const auto ids = RandomIds(rng, shape, positions, 0, 1, cols);
+  auto small_jobs = [&](int n) {
+    for (int i = 0; i < n; ++i) {
+      std::vector<int64_t> small(4 * cols);
+      for (auto& id : small) id = 10000 + static_cast<int64_t>(rng() % 10000);
+      ASSERT_TRUE(store->Prefetch(small.data(), 4, 0, 1));
+      DrainReadAhead(store.get());
+    }
+  };
+
+  ASSERT_TRUE(store->Prefetch(ids.data(), positions, 0, 1));
+  DrainReadAhead(store.get());
+  ASSERT_TRUE(store->Prefetch(ids.data(), positions, 0, 1));
+  DrainReadAhead(store.get());
+  // Fifteen more jobs: the ring entry of the first job is reused by the last
+  // of them; the second job stays.
+  small_jobs(15);
+  RowTableStats before = store->Stats();
+  ASSERT_TRUE(req.Post(ids, positions, 0, 1));
+  req.ExpectRows(ids, 0);
+  RowTableStats after = store->Stats();
+  EXPECT_EQ(after.readahead_hits - before.readahead_hits, static_cast<uint64_t>(positions))
+      << "the second job's slots were used";
+  EXPECT_EQ(after.readahead_expired, before.readahead_expired);
+
+  // Once the second job is retired too, the positions are found expired and
+  // resolved the ordinary way.
+  small_jobs(16);
+  before = store->Stats();
+  ASSERT_TRUE(req.Post(ids, positions, 0, 1));
+  req.ExpectRows(ids, 0);
+  after = store->Stats();
+  EXPECT_EQ(after.readahead_hits, before.readahead_hits);
+  // The last small job publishes its 4 positions after the second job retired:
+  // they may take over ways of the retired entries in their buckets, and those
+  // positions then miss without being counted as expired.
+  const uint64_t expired = after.readahead_expired - before.readahead_expired;
+  EXPECT_LE(expired, static_cast<uint64_t>(positions));
+  EXPECT_GE(expired, static_cast<uint64_t>(positions - 4));
+  store.reset();
+  RemoveDirs(dirs);
+}
+
+// An urgent job runs right after the job in progress, ahead of the jobs that
+// were queued before it.
+TEST(RowTable, UrgentReadAheadGoesAheadOfQueuedJobs) {
+  Shape shape;
+  shape.table_rows = {20000};
+  const auto dirs = MakeDirs("urgent", 2);
+  WriteTable(dirs, shape);
+  std::string error;
+  const int cols = 8;
+  const int64_t big = 4096, positions = 1100;
+  // Room for every row of the table pinned at once, so that no position of the
+  // urgent job goes unpublished for want of a slot.
+  auto store = RowTableStore::Open(BaseConfig(dirs, cols, static_cast<int>(big), 1 << 17), &error);
+  ASSERT_NE(store, nullptr) << error;
+  Requester req(store.get(), shape, cols);
+  std::mt19937_64 rng(13);
+
+  // Six large jobs, then the urgent one.
+  for (int i = 0; i < 6; ++i) {
+    const auto later = RandomIds(rng, shape, big, 0, 1, cols);
+    ASSERT_TRUE(store->Prefetch(later.data(), big, 0, 1));
+  }
+  const auto next = RandomIds(rng, shape, positions, 0, 1, cols);
+  ASSERT_TRUE(store->Prefetch(next.data(), positions, 0, 1, /*urgent=*/true));
+  // The urgent job is first or second of those still queued: it is done once
+  // two of them are.
+  const uint64_t queued = store->Stats().readahead_queued;
+  ASSERT_GE(queued, 3u) << "the large jobs ran before the urgent one was queued";
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (store->Stats().readahead_queued > queued - 2) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline) << "read-ahead did not progress";
+    std::this_thread::sleep_for(std::chrono::microseconds(200));
+  }
+  const uint64_t hits_before = store->Stats().readahead_hits;
+  ASSERT_TRUE(req.Post(next, positions, 0, 1));
+  req.ExpectRows(next, 0);
+  EXPECT_EQ(store->Stats().readahead_hits - hits_before, static_cast<uint64_t>(positions))
+      << "the urgent job was read ahead before the jobs queued in front of it";
+  DrainReadAhead(store.get());
+  store.reset();
+  RemoveDirs(dirs);
+}
+
 TEST(RowTable, SharedCacheServesTheOtherSharersRows) {
   const Shape shape;
   const auto dirs = MakeDirs("shared", 2);

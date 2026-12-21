@@ -66,7 +66,9 @@
 // SSD-tier instances reads them into the cache, so read-ahead never sits
 // between a request and its readers, and publishes the resolved slots per
 // position; a request whose position carries the same ids takes the slots from
-// there instead of resolving them again.
+// there instead of resolving them again.  The slots of the last 16 jobs are
+// kept; a position published again by a newer job moves over to it, so it
+// stays as long as the newest job holding its rows.
 //
 // Read-ahead publishes slots for table 0 only, the table a forward pass needs
 // first.
@@ -153,6 +155,9 @@ struct RowTableStats {
   uint64_t lookups = 0;         // ids resolved for requests
   uint64_t misses = 0;          // of those, rows read from SSD by the request
   uint64_t readahead_hits = 0;  // positions whose slots came from a read-ahead
+  // Positions whose ids a read-ahead had published, but under a job retired
+  // before the request came (resolved the ordinary way instead).
+  uint64_t readahead_expired = 0;
   uint64_t readahead_rows = 0;  // ids resolved by read-ahead
   uint64_t readahead_reads = 0;
   uint64_t readahead_dropped = 0;  // ids read-ahead gave up on (set full of rows in use)
@@ -184,10 +189,13 @@ class RowTableStore {
   virtual uint64_t table_slots() const = 0;
 
   // Queues ids [positions, k, cols] (copied) for read-ahead, the tables being
-  // first_table .. first_table + k - 1.  False when the queue is full or the
-  // shape does not fit the configuration; the rows are then read by the request
-  // itself.
-  virtual bool Prefetch(const int64_t* ids, int64_t positions, int first_table, int k) = 0;
+  // first_table .. first_table + k - 1.  Jobs run in the order queued, except
+  // that an urgent one (ids the next request needs) goes behind the job in
+  // progress and the urgent ones queued before it.  False when the queue is
+  // full (urgent jobs have a bound of their own) or the shape does not fit the
+  // configuration; the rows are then read by the request itself.
+  virtual bool Prefetch(const int64_t* ids, int64_t positions, int first_table, int k,
+                        bool urgent = false) = 0;
 
   virtual RowTableStats Stats() const = 0;
 };
