@@ -6030,6 +6030,7 @@ __device__ __forceinline__ void EpCombineLlBf16_1250x(const EpArgs& args) {
   if constexpr (kTdmSend) __builtin_amdgcn_s_wait_tensorcnt(0);
   if (thdId == 0)
     __hip_atomic_store(_lcSeq + blockIdx.x, seq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  if constexpr (kCfg.combineExitBarrier) EpCrossDeviceBarrier1250x<kCfg>(args, true);
 }
 
 template <EpCfg kCfg, typename T>
