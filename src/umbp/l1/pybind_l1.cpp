@@ -62,7 +62,17 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
   m.attr("OP_HOLD") = static_cast<uint32_t>(OpKind::kHold);
   m.attr("OP_RELEASE") = static_cast<uint32_t>(OpKind::kRelease);
   m.attr("OP_PUBLISH") = static_cast<uint32_t>(OpKind::kPublish);
-  m.attr("NATIVE_L1_FABRIC_VERSION") = 3;
+  // Deprecated, and not to be changed again. MORI reads neither number:
+  // `mori.umbp_l1.require_native_l1_support` tests for `export_fabric_memory`,
+  // and `bind_layout` reads the second only as a flag (present and nonzero:
+  // identities are forwarded). Delete both once no caller compares them.
+  //
+  // The first one is 2 because that is what ATOM main compares it with, for
+  // equality. #1119 had raised it to 3 for multipart pools and named layouts,
+  // which only added keyword arguments to the interface of 2, and ATOM main
+  // with `transport: fabric` stopped starting. A caller that compares it with
+  // 3 has to drop that check.
+  m.attr("NATIVE_L1_FABRIC_VERSION") = 2;
   m.attr("NATIVE_L1_NAMED_LAYOUT_VERSION") = 1;
   py::register_exception<FetchInDoubtError>(m, "FetchInDoubtError", PyExc_RuntimeError);
 
@@ -302,6 +312,10 @@ PYBIND11_MODULE(mori_umbp_l1, m) {
           d["store_released_slots"] = stats.store_released_slots;
           d["store_dropped_held_slots"] = stats.store_dropped_held_slots;
           d["store_dropped_keys"] = stats.store_dropped_keys;
+          d["peer_held_ahead_slots"] = stats.peer_held_ahead_slots;
+          d["peer_held_evictions"] = stats.peer_held_evictions;
+          d["peer_holds_calls"] = stats.peer_holds_calls;
+          d["peer_holds_keys"] = stats.peer_holds_keys;
           out.append(std::move(d));
         }
         return out;

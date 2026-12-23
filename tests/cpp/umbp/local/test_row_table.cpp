@@ -684,6 +684,22 @@ TEST(SsdTierReadOnly, RefusesADirectoryWithNothingToRead) {
   RemoveDirs(dirs);
 }
 
+TEST(SsdTierReadOnly, RefusesTheOffsetAllocatorLayout) {
+  const auto dirs = MakeDirs("ro_offset", 1);
+  UMBPSsdConfig cfg = TierConfig();
+  std::vector<char> value(4096, 'x');
+  {
+    SSDTier writer(dirs[0], cfg.capacity_bytes, cfg);
+    ASSERT_TRUE(writer.Write("a", value.data(), value.size()));
+  }
+  const auto before = ListFiles(dirs[0]);
+  cfg.layout_mode = UMBPSsdLayoutMode::OffsetAllocator;
+  EXPECT_THROW(SSDTier(dirs[0], cfg.capacity_bytes, cfg, SSDAccessMode::ReadOnly),
+               std::runtime_error);
+  EXPECT_EQ(ListFiles(dirs[0]), before);
+  RemoveDirs(dirs);
+}
+
 // ssd.strict_io turns the two silent fallbacks into a failed open.
 TEST(SsdTierStrictIo, RefusesToDegrade) {
   const auto dirs = MakeDirs("strict", 1);
