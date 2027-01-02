@@ -137,18 +137,37 @@ def test_peak_has_wide_general_rows_on_a_whole_card(
                 assert (comb > tc._CAPPED_BLOCKS) is wide_comb, (hidden, dtype, quant)
 
 
-def test_capped_without_rows_keeps_the_buckets_that_fit_and_warns(gfx1250, caplog):
+@pytest.mark.parametrize("cus, wide", [(0, True), (96, False)])
+@pytest.mark.parametrize("world", [16, 32])
+def test_peak_past_8_ranks_is_wide_for_the_fp4_dispatch_and_the_push(
+    gfx1250, monkeypatch, world, cus, wide
+):
+    monkeypatch.setattr(tc._gpu, "cu_count", lambda: cus)
+    for hidden in (1024, 3584, 7168, 8192):
+        for topk in (5, 6, 8):
+            t = tc.lookup(
+                world, hidden, topk, dtype="fp4", quant_type="fp4_blockwise_1x32"
+            )
+            _, disp, _, comb, _ = tc.pick_bucket(t["schedule"], 4096)
+            assert (disp, comb) == ((128, 128) if wide else (64, 64)), (hidden, topk)
+
+
+def test_capped_without_rows_keeps_the_buckets_that_fit_and_warns(
+    gfx1250, monkeypatch, caplog
+):
     tc._warn_no_capped_rows.cache_clear()
-    peak = tc.lookup(16, 7168, 6, dtype="fp4", profile="peak")
-    capped = tc.lookup(16, 7168, 6, dtype="fp4", profile="capped")
+    # A gfx1250-strict part has no general rows.
+    monkeypatch.setattr(tc._gpu, "asic_revision", lambda: 0)
+    peak = tc.lookup(4, 7168, 9, dtype="fp4", profile="peak")
+    capped = tc.lookup(4, 7168, 9, dtype="fp4", profile="capped")
 
     def dispatch_at(t, ct):
         return tc.pick_bucket(t["schedule"], ct)[1:3]
 
-    assert dispatch_at(peak, 512) == dispatch_at(capped, 512) == (64, 16)
-    assert dispatch_at(peak, 8192)[0] > tc._CAPPED_BLOCKS
-    assert dispatch_at(capped, 8192) == (64, 16)
-    assert "no capped dispatch rows for EP16 hidden 7168 topk 6" in caplog.text
+    assert dispatch_at(peak, 1024) == dispatch_at(capped, 1024) == (64, 16)
+    assert dispatch_at(peak, 16384)[0] > tc._CAPPED_BLOCKS
+    assert dispatch_at(capped, 16384) == (64, 16)
+    assert "no capped dispatch rows for EP4 hidden 7168 topk 9" in caplog.text
 
 
 def test_capped_keeps_a_fitting_bucket_after_a_wide_one(gfx1250, monkeypatch):

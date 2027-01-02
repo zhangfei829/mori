@@ -79,9 +79,17 @@ def test_the_shapes_here_are_in_no_table():
     assert not listed & set(UNLISTED)
 
 
+def test_only_ep8_on_half_cards_has_rows_for_one_topk():
+    for table in tables():
+        assert all(key[2] is None for key in table.get("gfx1250", {}))
+    for table in (*tables(), tc._CARD_TABLE):
+        for key in table.get("gfx1250/96cu", {}):
+            assert key[2] is None or key[0] == 8, key
+
+
 @pytest.mark.parametrize("hidden, topk", UNLISTED)
 @pytest.mark.parametrize("quant", QUANTS)
-@pytest.mark.parametrize("world", [4, 8, 16])
+@pytest.mark.parametrize("world", [4, 8, 16, 32])
 def test_an_unlisted_shape_has_a_schedule(gfx1250, world, quant, hidden, topk):
     for dtype in ("bf16", "fp8", "fp4"):
         kw = dict(dtype=dtype, quant_type=quant)
@@ -92,9 +100,9 @@ def test_an_unlisted_shape_has_a_schedule(gfx1250, world, quant, hidden, topk):
 
 
 @pytest.mark.parametrize("quant", (*QUANTS, "fp4_blockwise_1x128"))
-@pytest.mark.parametrize("world", [4, 8])
+@pytest.mark.parametrize("world", [4, 8, 16, 32])
 def test_the_grid_reads_no_topk(gfx1250, world, quant):
-    # A row for one topk leaves the ones next to it behind: a whole card has none.
+    # A row for one topk leaves the ones next to it behind.
     if world == 8 and tc.split_card():
         pytest.skip("a 96 CU part has EP8 rows of its own")
     for hidden in range(1024, 8193, 256):

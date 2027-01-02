@@ -280,16 +280,6 @@ _DISPATCH_TABLE: dict = {
                 (None, 64, 16),
             ),
         },
-        # EP16 on four 4-GPU hosts, topk 6, fp4 dispatch, 2026-10-11. 128x16 is the only geometry
-        # that builds the pinned-destination dispatch (kDPin in ep_intranode_1250x.hpp). 128x16
-        (16, 7168, 6, None): {
-            None: ((None, 64, 16),),
-            "fp4": ((512, 64, 16), (None, 128, 16)),
-        },
-        (32, 7168, 6, None): {
-            None: ((512, 64, 16), (2048, 64, 16), (None, 128, 16)),
-            "fp4": ((512, 64, 16), (1024, 64, 16), (None, 128, 16)),
-        },
     },
     # Parts that can run gfx1250-strict (ASIC revision 0), either code target, EP4.
     # Dispatch and combine hold one block per CU (LDS) while a block waits for the whole
@@ -364,9 +354,6 @@ _DISPATCH_TABLE: dict = {
         (8, 7168, 8, None): {
             None: ((None, 64, 16),),
         },
-        (16, 7168, 8, None): {
-            None: ((None, 64, 16),),
-        },
     },
 }
 
@@ -380,7 +367,6 @@ _COMBINE_TABLE: dict = {
     "gfx1250/96cu": {
         (8, 7168, 6, None): ((None, 32, 8),),
         (8, 7168, 8, None): ((None, 64, 8),),
-        (16, 7168, 8, None): ((None, 64, 8),),
     },
     "gfx1250": {
         # A 512-warp grid gives some warps a second token past 512 and leaves them half full below
@@ -486,28 +472,6 @@ _COMBINE_PUSH_TABLE: dict = {
             (8, None, None, None): ((1536, 64, 8), (None, 64, 24)),
             (16, None, None, None): ((2048, 64, 8), (None, 64, 24)),
             (32, None, None, None): ((512, 64, 8), (2047, 64, 16), (None, 64, 24)),
-            # EP16, 2026-10-11, dispatch 128x16, one M=16384 plan, 3 alternating rounds, combine us:
-            #   ct     64x8   64x16  64x24  128x16 128x24
-            #   64     16.0   24.4   24.9   22.6   22.9
-            #   512    28.3   34.4   34.7   30.7   31.3
-            #   1024   46.4                 40.7   41.6
-            #   2048   74.0                 57.0   57.5
-            #   4096  127.9  111.8  109.3   88.2   87.6
-            #   8192  232.7                159.4  159.0
-            #   16384 434.2  369.1  353.5  306.8  303.5
-            # The edge between 512 and 1024 is unswept.
-            (16, 7168, 6, None): (
-                (512, 64, 8),
-                (8192, 128, 16),
-                (None, 128, 24),
-            ),
-            (32, 7168, 6, None): (
-                (512, 64, 8),
-                (2047, 64, 16),
-                (2048, 64, 24),
-                (16384, 128, 24),
-                (None, 64, 16),
-            ),
         },
         # gfx1250-strict parts, EP4. No 24-warp geometry: several times slower there.
         "gfx1250-strict": {
@@ -581,13 +545,6 @@ _COMBINE_PUSH_TABLE: dict = {
             ),
             (16, None, None, None): ((2048, 64, 8), (None, 64, 24)),
             (32, None, None, None): ((512, 64, 8), (2047, 64, 16), (None, 64, 24)),
-            (32, 7168, 6, None): (
-                (256, 64, 8),
-                (384, 128, 8),
-                (2048, 128, 16),
-                (16384, 128, 24),
-                (None, 64, 16),
-            ),
         },
         # gfx1250-strict parts, EP4: no 24-warp geometry, as above.
         "gfx1250-strict": {
@@ -626,7 +583,6 @@ _BF16_PUSH_TABLE: dict = {
         (8, None, None, None): ((192, 64, 8), (None, 64, 16)),
         (8, 7168, 6, None): ((128, 32, 8), (None, 32, 16)),
         (8, 7168, 8, None): ((None, 64, 16),),
-        (16, 7168, 8, None): ((None, 64, 16),),
     },
 }
 
@@ -665,9 +621,6 @@ _LL128_TABLE: dict = {
             },
             (32, None, None, None): {
                 "fp4": dict(max_tok=64, dispatch=(64, 16), combine=(64, 8)),
-            },
-            (16, 7168, 6, None): {
-                "fp4": dict(max_tok=128, dispatch=(64, 16), combine=(64, 8))
             },
         },
     },
@@ -762,8 +715,19 @@ _LL128_TABLE: dict = {
             (8, 7168, 8, None): {
                 "bf16": dict(max_tok=64, dispatch=(64, 8), combine=(64, 16)),
             },
-            (16, 7168, 8, None): {
+            # Two hosts, bf16, dispatch + combine us, LL128 | schedule. Long rows cross earlier, and
+            # a topk above 8 earlier still; an fp8 row is ahead past 128 tokens at every size here.
+            #   ct    2048 topk 8   | 5120 topk 6   | 7168 topk 8    | 8192 topk 8
+            #   80     46.0   68.0  |  54.4   72.0  |  72.6    85.6  |  84.8    90.5
+            #   128    59.3   71.7  |  70.1   85.4  | 101.7   102.0  | 121.6   111.4
+            #   200    77.8   79.7  |  98.1   99.1  | 146.3   131.2  | 173.8   145.7
+            (16, None, None, None): {
+                "bf16": dict(max_tok=128, dispatch=(64, 16), combine=(64, 16)),
+                "fp8": dict(max_tok=128, dispatch=(64, 16), combine=(64, 16)),
+            },
+            (16, range(6912, 8193), None, None): {
                 "bf16": dict(max_tok=80, dispatch=(64, 16), combine=(64, 16)),
+                "fp8": dict(max_tok=128, dispatch=(64, 16), combine=(64, 16)),
             },
         },
     },
@@ -820,6 +784,17 @@ _PEAK_ROWS: dict = {
                 None: ((None, 256, 8),),
                 "bf16": ((None, 64, 16),),
                 "fp4": ((3072, 256, 8), (None, 256, 16)),
+            },
+            # EP16 and EP32 were swept at hidden 7168 topk 6 alone, on trays of four. At hidden
+            # 7168 the fp4 dispatch of 128x16 also pins each destination to warps (kDPin in
+            # ep_intranode_1250x.hpp); no other grid does.
+            (16, None, None, None): {
+                None: ((None, 64, 16),),
+                "fp4": ((512, 64, 16), (None, 128, 16)),
+            },
+            (32, None, None, None): {
+                None: ((2048, 64, 16), (None, 128, 16)),
+                "fp4": ((1024, 64, 16), (None, 128, 16)),
             },
         },
     },
@@ -881,12 +856,27 @@ _PEAK_ROWS: dict = {
         "gfx1250": {
             **_EP4_PEAK_PUSH,
             (8, None, None, None): ((2048, 256, 8), (None, 192, 24)),
+            # Four trays, combine us, 7168 topk 6:
+            #   ct     64x8   64x16  64x24  128x16 128x24
+            #   512    28.3   34.4   34.7   30.7   31.3
+            #   1024   46.4                 40.7   41.6
+            #   2048   74.0                 57.0   57.5
+            #   4096  127.9  111.8  109.3   88.2   87.6
+            #   16384 434.2  369.1  353.5  306.8  303.5
+            (16, None, None, None): ((512, 64, 8), (8192, 128, 16), (None, 128, 24)),
+            (32, None, None, None): ((512, 64, 8), (2047, 64, 16), (None, 128, 24)),
         },
     },
     "fp8_blockwise_1x32": {
         "gfx1250": {
             **_EP4_PEAK_PUSH,
             (8, None, None, None): ((1024, 256, 8), (None, 192, 24)),
+            (32, None, None, None): (
+                (256, 64, 8),
+                (384, 128, 8),
+                (2048, 128, 16),
+                (None, 128, 24),
+            ),
         },
     },
 }
@@ -1051,7 +1041,9 @@ _CARD_TABLE: dict = {
     "gfx1250/96cu": {
         (8, 7168, 6, None): dict(pull_blocks=8, pull_launch_max=256),
         (8, 7168, 8, None): dict(pull_blocks=8, pull_launch_max=256, ll_dedup=False),
-        (16, 7168, 8, None): dict(pull_blocks=8, pull_launch_max=256, ll_dedup=False),
+        (16, None, None, None): dict(
+            pull_blocks=8, pull_launch_max=512, ll_dedup=False
+        ),
     },
 }
 

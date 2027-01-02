@@ -113,9 +113,9 @@ class TuningKeyTest(unittest.TestCase):
 
     def test_rev0_falls_back_to_gfx1250_rows(self):
         shape = (16, 7168, 6)  # no gfx1250-strict row
-        rev0 = self.lookup(self.REV0, {}, shape)
-        self.assertEqual(rev0, self.lookup(self.REV1, {}, shape))
-        self.assertIsNotNone(rev0["schedule"])
+        tables = {"gfx1250": {(*shape, None): {None: ((512, 64, 8), (None, 64, 16))}}}
+        t = self.lookup(self.REV0, tables, shape)
+        self.assertEqual([b[:3] for b in t["schedule"]], [(512, 64, 8), (None, 64, 16)])
 
     def test_rev0_ep4_hidden5120_rows(self):
         # The capped lookup of both DeepSeek-V4.1-Flash MoEs, which the op takes by default.
